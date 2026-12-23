@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:block/cube_all",
+  "textures": {
+    "all": "sunrise_force_join_neoforge:block/unknown_block"
+  }
+}

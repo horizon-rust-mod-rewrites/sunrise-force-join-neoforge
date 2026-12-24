@@ -196,6 +196,22 @@ fn is_ignored_namespace(id: &str) -> bool {
 /// Extract an expected NeoForge channel version from a mismatch detail string.
 fn extract_expected_version(detail: &str) -> Option<String> {
     let lower = detail.to_ascii_lowercase();
+    // NeoForge raw translation key:
+    // `neoforge.network.negotiation.failure.version.mismatch <server_ver> <client_ver>`
+    for raw_marker in ["version.mismatch "] {
+        if let Some(pos) = lower.find(raw_marker) {
+            let after = detail[pos + raw_marker.len()..].trim_start();
+            let token: String = after
+                .trim_start_matches(['"', '\'', '(', '[', ':'])
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
+                .collect();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+
     for marker in [
         "expected ",
         "server version ",
@@ -221,17 +237,21 @@ fn extract_expected_version(detail: &str) -> Option<String> {
 }
 
 /// Infer channel flow from NeoForge flow mismatch messages.
+///
+/// For two-argument NeoForge keys such as
+/// `neoforge.network.negotiation.failure.flow.client.mismatch CLIENTBOUND SERVERBOUND`,
+/// the first flow token is the server's expected flow, so we prefer the earliest match.
 fn extract_flow_hint(detail: &str) -> Option<LearnedFlow> {
     let upper = detail.to_ascii_uppercase();
-    if upper.contains("BIDIRECTIONAL") {
-        Some(LearnedFlow::Bidirectional)
-    } else if upper.contains("SERVERBOUND") {
-        Some(LearnedFlow::Serverbound)
-    } else if upper.contains("CLIENTBOUND") {
-        Some(LearnedFlow::Clientbound)
-    } else {
-        None
-    }
+    [
+        ("BIDIRECTIONAL", LearnedFlow::Bidirectional),
+        ("SERVERBOUND", LearnedFlow::Serverbound),
+        ("CLIENTBOUND", LearnedFlow::Clientbound),
+    ]
+    .into_iter()
+    .filter_map(|(needle, flow)| upper.find(needle).map(|pos| (pos, flow)))
+    .min_by_key(|(pos, _)| *pos)
+    .map(|(_, flow)| flow)
 }
 
 #[cfg(test)]
@@ -304,5 +324,34 @@ mod tests {
                 .iter()
                 .any(|c| c.id == "mod_two:play" && c.version == "2.5.0")
         );
+    }
+
+    #[test]
+    fn parses_raw_neoforge_flow_and_version_translation_keys() {
+        let offered = vec![
+            LearnedChannel::new("create:toolbox_dispose_all", "1", LearnedFlow::Bidirectional),
+            LearnedChannel::new("sable:stop_tracking_sub_level", "1", LearnedFlow::Serverbound),
+            LearnedChannel::new("create:sync_rail_graph", "1", LearnedFlow::Clientbound),
+        ];
+        let summary = concat!(
+            "create:toolbox_dispose_all: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.flow.client.missing SERVERBOUND; ",
+            "sable:stop_tracking_sub_level: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.flow.client.mismatch CLIENTBOUND SERVERBOUND; ",
+            "create:sync_rail_graph: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.version.mismatch 6.0.10 1"
+        );
+        let learned = parse_disconnect_channels(summary, &offered);
+        assert_eq!(learned.len(), 3);
+
+        let toolbox = learned.iter().find(|c| c.id == "create:toolbox_dispose_all").unwrap();
+        assert_eq!(toolbox.flow, LearnedFlow::Serverbound);
+
+        let sable = learned.iter().find(|c| c.id == "sable:stop_tracking_sub_level").unwrap();
+        assert_eq!(sable.flow, LearnedFlow::Clientbound);
+
+        let rail = learned.iter().find(|c| c.id == "create:sync_rail_graph").unwrap();
+        assert_eq!(rail.version, "6.0.10");
+        assert_eq!(rail.flow, LearnedFlow::Clientbound);
     }
 }

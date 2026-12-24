@@ -196,18 +196,27 @@ fn is_ignored_namespace(id: &str) -> bool {
 /// Extract an expected NeoForge channel version from a mismatch detail string.
 fn extract_expected_version(detail: &str) -> Option<String> {
     let lower = detail.to_ascii_lowercase();
-    // NeoForge raw translation key:
-    // `neoforge.network.negotiation.failure.version.mismatch <server_ver> <client_ver>`
+    // NeoForge raw translation key (NetworkComponentNegotiator.java:183):
+    // `neoforge.network.negotiation.failure.version.mismatch <client_ver> <server_ver>`
     for raw_marker in ["version.mismatch "] {
         if let Some(pos) = lower.find(raw_marker) {
             let after = detail[pos + raw_marker.len()..].trim_start();
-            let token: String = after
-                .trim_start_matches(['"', '\'', '(', '[', ':'])
-                .chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
-                .collect();
-            if !token.is_empty() {
-                return Some(token);
+            let mut tokens = after.split_whitespace().filter_map(|raw| {
+                let cleaned: String = raw
+                    .trim_start_matches(['"', '\'', '(', '[', ':'])
+                    .chars()
+                    .take_while(|c| !matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
+                    .collect();
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            });
+            let first = tokens.next();
+            let second = tokens.next();
+            if let Some(server_ver) = second.or(first) {
+                return Some(server_ver);
             }
         }
     }
@@ -339,7 +348,7 @@ mod tests {
             "sable:stop_tracking_sub_level: neoforge.network.negotiation.failure.mod ",
             "neoforge.network.negotiation.failure.flow.client.mismatch CLIENTBOUND SERVERBOUND; ",
             "create:sync_rail_graph: neoforge.network.negotiation.failure.mod ",
-            "neoforge.network.negotiation.failure.version.mismatch 6.0.10 1"
+            "neoforge.network.negotiation.failure.version.mismatch 1 6.0.10"
         );
         let learned = parse_disconnect_channels(summary, &offered);
         assert_eq!(learned.len(), 3);

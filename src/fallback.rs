@@ -4,20 +4,26 @@
 //! so any real mod port that registers a namespace-specific mapper automatically takes
 //! precedence, while unclaimed modded content renders safely as placeholders instead of
 //! crashing or disconnecting Sunrise.
+//!
+//! All default IDs below are verified **Sunrise 26.3 (protocol `777`)** numeric IDs,
+//! because `sunrise_neoforge_bridge` forwards fallback mapper outputs directly to Sunrise.
 
 use crate::config::ModConfig;
 
-/// Default fallback vanilla block state ID (`minecraft:magenta_concrete`, state ID 13037),
-/// overridden when `placeholder_block_state_id` is set in `sunrise-force-join-neoforge.toml`.
-pub const DEFAULT_PLACEHOLDER_BLOCK_STATE_ID: u32 = 13_037;
+/// Default fallback vanilla Sunrise 26.3 (protocol `777`) block state ID
+/// (`minecraft:magenta_concrete`, state ID `17_013`, opaque full cube), overridden when
+/// `placeholder_block_state_id` is set in `sunrise-force-join-neoforge.toml`.
+pub const DEFAULT_PLACEHOLDER_BLOCK_STATE_ID: u32 = 17_013;
 
-/// Default fallback item ID (`minecraft:magenta_concrete` item, valid stackable item in 1.21.1 & 26.3),
-/// overridden when `placeholder_item_id` is set in `sunrise-force-join-neoforge.toml`.
-pub const DEFAULT_PLACEHOLDER_ITEM_ID: i32 = 579;
+/// Default fallback Sunrise 26.3 (protocol `777`) item ID (`minecraft:magenta_concrete`,
+/// protocol ID `691`), overridden when `placeholder_item_id` is set in
+/// `sunrise-force-join-neoforge.toml`.
+pub const DEFAULT_PLACEHOLDER_ITEM_ID: i32 = 691;
 
-/// Safe vanilla entity type ID (`minecraft:armor_stand` = 3) used when a server spawns an
-/// unknown modded entity type not claimed by any addon mod.
-pub const DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID: i32 = 3;
+/// Safe vanilla Sunrise 26.3 (protocol `777`) entity type ID (`minecraft:armor_stand`,
+/// protocol ID `5`) used when a server spawns an unknown modded entity type not claimed
+/// by any addon mod.
+pub const DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID: i32 = 5;
 
 /// Resolved fallback placeholder IDs from defaults + optional user config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +52,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uses_defaults_when_unconfigured() {
+    fn uses_sunrise_26_3_defaults_when_unconfigured() {
         let ids = FallbackIds::from_config(&ModConfig::default());
+        assert_eq!(ids.block_state_id, 17_013);
+        assert_eq!(ids.item_id, 691);
+        assert_eq!(ids.entity_type_id, 5);
         assert_eq!(ids.block_state_id, DEFAULT_PLACEHOLDER_BLOCK_STATE_ID);
         assert_eq!(ids.item_id, DEFAULT_PLACEHOLDER_ITEM_ID);
         assert_eq!(ids.entity_type_id, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID);

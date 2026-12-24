@@ -29,9 +29,9 @@ servers = [
 ]
 
 # Optional: override fallback Sunrise 26.3 IDs
-# placeholder_block_state_id = 13037
-# placeholder_item_id = 579
-# placeholder_entity_type_id = 3
+# placeholder_block_state_id = 17013
+# placeholder_item_id = 691
+# placeholder_entity_type_id = 5
 ```
 
 ## Building from Source

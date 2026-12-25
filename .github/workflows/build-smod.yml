@@ -77,6 +77,27 @@ jobs:
       - name: Build sunrise_force_join_neoforge.smod
         run: cargo sunrise-mod build --with /tmp/sunrise-neoforge-bridge --verbose
 
+      - name: Run unit and integration tests
+        run: |
+          if [ ! -e /tmp/sunrise-neoforge-bridge/.sunrise ]; then
+            ln -s "$PWD/.sunrise" /tmp/sunrise-neoforge-bridge/.sunrise
+          fi
+          mkdir -p /tmp/force-join-test
+          cat > /tmp/force-join-test/Cargo.toml <<EOF
+          [package]
+          name = "mod-sunrise_force_join_neoforge"
+          version = "0.2.0"
+          edition = "2024"
+
+          [lib]
+          path = "$PWD/src/lib.rs"
+
+          [dependencies]
+          sunrise-mod-api = { path = "/tmp/sunrise-neoforge-bridge/.sunrise/sdk/api/crates/sunrise-mod-api" }
+          sunrise_neoforge_bridge = { package = "mod-sunrise_neoforge_bridge", path = "/tmp/sunrise-neoforge-bridge" }
+          EOF
+          cargo test --manifest-path /tmp/force-join-test/Cargo.toml
+
       - name: Upload .smod artifact
         uses: actions/upload-artifact@v4
         with:

@@ -6,16 +6,11 @@ Actionable follow-ups for `sunrise-force-join-neoforge` from the `767` ↔ `777`
 
 ## Fallback Mapper & Gameplay Ergonomics
 
-- [ ] **[P3] Reduce collision rubberbanding for non-solid modded blocks** — `src/fallback.rs:16`, `src/lib.rs:101-103`
-  - **Current behavior:** Every unmapped modded block state falls back to `DEFAULT_PLACEHOLDER_BLOCK_STATE_ID = 17_013` (`minecraft:magenta_concrete`, full opaque solid cube).
-  - **Symptom:** Non-solid modded blocks (crops, wild plants, carpets, torches, cables, pipes) collide client-side as full solid cubes while the server lets players walk through, causing movement rubberbanding and visual occlusion.
-  - **Fix:** Add an optional config setting (or heuristic/category override in `sunrise-force-join-neoforge.toml`) for a non-solid placeholder block state (e.g., pass-through/transparent placeholder) for known non-solid block patterns once `sunrise-neoforge-bridge` passes real resource IDs instead of `"unknown:block_state_{id}"`.
+- [x] **[P3] Reduce collision rubberbanding for non-solid modded blocks** — `src/fallback.rs`, `src/config.rs`, `src/lib.rs`
+  - **Done:** Added `DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID = 16_832` (`minecraft:structure_void`, pass-through / zero collision / transparent), `FallbackPolicy`, built-in non-solid block heuristics with solid exclusions (e.g., crates, bales, encased pipes, facades, walls/fences/doors), and optional `placeholder_non_solid_block_state_id`, `non_solid_block_patterns`, and `solid_block_patterns` overrides in `sunrise-force-join-neoforge.toml`.
 
-- [ ] **[P3] Coordinate fallback entity metadata once `SET_ENTITY_DATA` lands** — `src/fallback.rs:29`, `src/lib.rs:108-110`
-  - **Current behavior:** Every unmapped modded entity falls back to `DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID = 5` (`minecraft:armor_stand`, `0.5 × 1.975` clickable hitbox).
-  - **Symptom:** Because `sunrise-neoforge-bridge` currently drops `SET_ENTITY_DATA`, fallback armor stands cannot be marked `Marker` or `Small` and block clicks/raycasts for small or invisible modded entities (projectiles, seats, custom displays).
-  - **Fix:** Once `sunrise-neoforge-bridge` implements `SET_ENTITY_DATA` (`0x58 → 0x65`), verify that fallback armor-stand entities don't receive incompatible modded entity metadata indices/serializers (strip/clamp out-of-range metadata for fallback-remapped entities or allow configuring a minimal marker flag).
+- [x] **[P3] Coordinate fallback entity metadata once `SET_ENTITY_DATA` lands** — `src/entity_data.rs`, `src/fallback.rs`, `src/config.rs`, `src/lib.rs`
+  - **Done:** Added `FallbackEntityTracker` and `sanitize_fallback_entity_data_767` wired via `sunrise_neoforge_bridge::api::register_clientbound_play_filter` (`ADD_ENTITY`, `SET_ENTITY_DATA`, `REMOVE_ENTITIES`, `LOGIN`, `RESPAWN`, `UPDATE_TAGS`, `START_CONFIGURATION`). Fallback-remapped entities retain only safe base `Entity` metadata (`0..=7`), drop modded/mismatched slots (stopping cleanly on unknown serializers), and optionally set `ArmorStand.DATA_CLIENT_FLAGS` (`Small`, `NoBasePlate`, `Marker`) automatically for projectiles/seats/displays or via `placeholder_entity_marker`, `placeholder_entity_small`, and `non_clickable_entity_patterns`.
 
-- [ ] **[P3] Verify fallback precedence after `block_state_ids` fix in `sunrise-neoforge-bridge`** — `src/lib.rs:100-111`
-  - Currently `sunrise-neoforge-bridge/src/remap.rs:91-95` emits synthetic `"unknown:block_state_{id}"` strings for modded block states `>26683`, which only works here because `register_fallback_block_mapper` ignores `_resource_id`.
-  - After `sunrise-neoforge-bridge` populates real block resource IDs, add an integration test confirming namespace-specific addon mappers take precedence over `sunrise-force-join-neoforge`'s catch-all fallback mappers.
+- [x] **[P3] Verify fallback precedence after `block_state_ids` fix in `sunrise-neoforge-bridge`** — `src/integration_tests.rs`
+  - **Done:** Added an end-to-end TCP proxy integration test against the real `sunrise_neoforge_bridge` proxy (sending `neoforge:frozen_registry` snapshots for blocks, items, and entities) registering fallback mappers *before* namespace-specific `"create"` addon mappers and verifying addon precedence, unclaimed fallback routing, non-solid block classification, vanilla pass-through, `UPDATE_TAGS` pending-spawn clearing, and `SET_ENTITY_DATA` sanitization.

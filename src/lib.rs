@@ -8,16 +8,23 @@
 //!    to `sunrise_neoforge_bridge`'s built-in `nf://` prefix.
 
 pub mod config;
+pub mod entity_data;
 pub mod fallback;
+#[cfg(test)]
+mod integration_tests;
 pub mod probe;
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use mod_api::Hooks;
 use sunrise_neoforge_bridge::api::{self, ChannelFlow, ChannelProbeContext, ChannelSpec, SessionInfo};
 
 use crate::config::ModConfig;
-use crate::fallback::FallbackIds;
+use crate::entity_data::{
+    FallbackEntityTracker, S2C_767_ADD_ENTITY, S2C_767_LOGIN, S2C_767_REMOVE_ENTITIES,
+    S2C_767_RESPAWN, S2C_767_SET_ENTITY_DATA, S2C_767_START_CONFIGURATION, S2C_767_UPDATE_TAGS,
+};
+use crate::fallback::FallbackPolicy;
 use crate::probe::{LearnedChannel, LearnedFlow};
 
 static REGISTERED: Once = Once::new();
@@ -39,9 +46,14 @@ fn to_bridge_flow(flow: LearnedFlow) -> ChannelFlow {
 }
 
 fn register_bridge_hooks() {
+    let cfg = ModConfig::load();
+    register_bridge_hooks_with_config(&cfg);
+}
+
+pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
     REGISTERED.call_once(|| {
-        let cfg = ModConfig::load();
-        let ids = FallbackIds::from_config(&cfg);
+        let policy = Arc::new(FallbackPolicy::from_config(cfg));
+        let entity_tracker = Arc::new(FallbackEntityTracker::new());
 
         // 1. Dynamic fallback channel probing when negotiation fails on unknown server channels.
         api::register_channel_probe_provider(|ctx: &ChannelProbeContext| {
@@ -76,16 +88,68 @@ fn register_bridge_hooks() {
         });
 
         // 2. Fallback content mappers (only invoked when no namespace-specific addon claims an ID).
-        let block_id = ids.block_state_id;
-        api::register_fallback_block_mapper(move |_resource_id: &str| Some(block_id));
+        let block_policy = Arc::clone(&policy);
+        api::register_fallback_block_mapper(move |resource_id: &str| {
+            Some(block_policy.map_block(resource_id))
+        });
 
-        let item_id = ids.item_id;
-        api::register_fallback_item_mapper(move |_resource_id: &str| Some(item_id));
+        let item_policy = Arc::clone(&policy);
+        api::register_fallback_item_mapper(move |resource_id: &str| {
+            Some(item_policy.map_item(resource_id))
+        });
 
-        let entity_id = ids.entity_type_id;
-        api::register_fallback_entity_mapper(move |_resource_id: &str| Some(entity_id));
+        let entity_policy = Arc::clone(&policy);
+        let mapper_tracker = Arc::clone(&entity_tracker);
+        api::register_fallback_entity_mapper(move |resource_id: &str| {
+            let mapped = entity_policy.map_entity(resource_id);
+            mapper_tracker.on_fallback_entity_mapped(resource_id, mapped, &entity_policy);
+            Some(mapped)
+        });
 
-        // 3. Optional config-driven server matching without typing `nf://`.
+        // 3. Coordinate SET_ENTITY_DATA sanitization for fallback-remapped entities.
+        let add_tracker = Arc::clone(&entity_tracker);
+        api::register_clientbound_play_filter(S2C_767_ADD_ENTITY, move |session, payload| {
+            add_tracker.on_add_entity(session, payload);
+            None
+        });
+
+        let data_tracker = Arc::clone(&entity_tracker);
+        api::register_clientbound_play_filter(S2C_767_SET_ENTITY_DATA, move |session, payload| {
+            data_tracker.filter_set_entity_data(session, payload)
+        });
+
+        let remove_tracker = Arc::clone(&entity_tracker);
+        api::register_clientbound_play_filter(S2C_767_REMOVE_ENTITIES, move |session, payload| {
+            remove_tracker.on_remove_entities(session, payload);
+            None
+        });
+
+        let login_tracker = Arc::clone(&entity_tracker);
+        api::register_clientbound_play_filter(S2C_767_LOGIN, move |session, _payload| {
+            login_tracker.clear_session(session);
+            None
+        });
+
+        let respawn_tracker = Arc::clone(&entity_tracker);
+        api::register_clientbound_play_filter(S2C_767_RESPAWN, move |session, _payload| {
+            respawn_tracker.clear_session(session);
+            None
+        });
+
+        api::register_clientbound_play_filter(S2C_767_UPDATE_TAGS, |_session, _payload| {
+            FallbackEntityTracker::clear_pending();
+            None
+        });
+
+        api::register_clientbound_play_filter(
+            S2C_767_START_CONFIGURATION,
+            |_session, _payload| {
+                FallbackEntityTracker::clear_pending();
+                None
+            },
+        );
+
+        // 4. Optional config-driven server matching without typing `nf://`.
         if !cfg.servers.is_empty() {
             let matcher_cfg = cfg.clone();
             api::register_server_matcher(move |raw_address: &str| {
@@ -93,7 +157,8 @@ fn register_bridge_hooks() {
             });
         }
 
-        // 4. Lightweight session lifecycle logging.
+        // 5. Lightweight session lifecycle logging and fallback entity cleanup.
+        let disconnect_tracker = Arc::clone(&entity_tracker);
         api::register_session_hooks(
             |session: &SessionInfo| {
                 eprintln!(
@@ -101,7 +166,8 @@ fn register_bridge_hooks() {
                     session.server_address, session.player_name
                 );
             },
-            |session: &SessionInfo| {
+            move |session: &SessionInfo| {
+                disconnect_tracker.clear_session(session);
                 eprintln!(
                     "[force-join] disconnected from NeoForge server {}",
                     session.server_address

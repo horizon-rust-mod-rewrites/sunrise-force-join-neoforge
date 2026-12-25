@@ -18,10 +18,35 @@ pub struct ModConfig {
     /// Optional override for the Sunrise 26.3 block state ID used to render unknown
     /// modded blocks (defaults to the fallback placeholder block state).
     pub placeholder_block_state_id: Option<u32>,
+    /// Optional override for the Sunrise 26.3 block state ID used to render unknown
+    /// non-solid modded blocks (defaults to `minecraft:structure_void`, state `16_832`).
+    pub placeholder_non_solid_block_state_id: Option<u32>,
+    /// Extra resource ID patterns (`"ns:path"`, `"ns:*"`, `"ns:prefix*"`, or path substring)
+    /// forced to the non-solid placeholder block state.
+    pub non_solid_block_patterns: Vec<String>,
+    /// Resource ID patterns forced to stay solid even if matched by the built-in heuristic.
+    pub solid_block_patterns: Vec<String>,
     /// Optional override for the Sunrise 26.3 item ID used to render unknown modded items.
     pub placeholder_item_id: Option<i32>,
     /// Optional override for the Sunrise 26.3 entity type ID used for unknown modded entities.
     pub placeholder_entity_type_id: Option<i32>,
+    /// Override for setting `ArmorStand` `Marker` (`0x10`) on fallback armor-stand entities.
+    /// `None` auto-detects small/invisible/non-clickable modded entities.
+    pub placeholder_entity_marker: Option<bool>,
+    /// Override for setting `ArmorStand` `Small` (`0x01`) on fallback armor-stand entities.
+    /// `None` mirrors `Marker` for each entity.
+    pub placeholder_entity_small: Option<bool>,
+    /// Extra entity resource ID patterns treated as non-clickable `Marker` entities when
+    /// `placeholder_entity_marker` is `None`.
+    pub non_clickable_entity_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveArray {
+    Servers,
+    NonSolidBlockPatterns,
+    SolidBlockPatterns,
+    NonClickableEntityPatterns,
 }
 
 impl ModConfig {
@@ -38,16 +63,24 @@ impl ModConfig {
     /// Minimal zero-dependency parser for `sunrise-force-join-neoforge.toml`.
     pub fn parse_toml(input: &str) -> Self {
         let mut cfg = Self::default();
-        let mut in_servers_array = false;
+        let mut active_array: Option<ActiveArray> = None;
         for raw_line in input.lines() {
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
-            if in_servers_array {
-                extract_quoted_strings(line, &mut cfg.servers);
+            if let Some(array_kind) = active_array {
+                let target = match array_kind {
+                    ActiveArray::Servers => &mut cfg.servers,
+                    ActiveArray::NonSolidBlockPatterns => &mut cfg.non_solid_block_patterns,
+                    ActiveArray::SolidBlockPatterns => &mut cfg.solid_block_patterns,
+                    ActiveArray::NonClickableEntityPatterns => {
+                        &mut cfg.non_clickable_entity_patterns
+                    }
+                };
+                extract_quoted_strings(line, target);
                 if line.contains(']') {
-                    in_servers_array = false;
+                    active_array = None;
                 }
                 continue;
             }
@@ -58,22 +91,55 @@ impl ModConfig {
                     "servers" => {
                         extract_quoted_strings(value, &mut cfg.servers);
                         if value.contains('[') && !value.contains(']') {
-                            in_servers_array = true;
+                            active_array = Some(ActiveArray::Servers);
+                        }
+                    }
+                    "non_solid_block_patterns" => {
+                        extract_quoted_strings(value, &mut cfg.non_solid_block_patterns);
+                        if value.contains('[') && !value.contains(']') {
+                            active_array = Some(ActiveArray::NonSolidBlockPatterns);
+                        }
+                    }
+                    "solid_block_patterns" => {
+                        extract_quoted_strings(value, &mut cfg.solid_block_patterns);
+                        if value.contains('[') && !value.contains(']') {
+                            active_array = Some(ActiveArray::SolidBlockPatterns);
+                        }
+                    }
+                    "non_clickable_entity_patterns" => {
+                        extract_quoted_strings(value, &mut cfg.non_clickable_entity_patterns);
+                        if value.contains('[') && !value.contains(']') {
+                            active_array = Some(ActiveArray::NonClickableEntityPatterns);
                         }
                     }
                     "placeholder_block_state_id" => {
-                        if let Ok(v) = value.parse::<u32>() {
+                        if let Some(v) = parse_u32(value) {
                             cfg.placeholder_block_state_id = Some(v);
                         }
                     }
+                    "placeholder_non_solid_block_state_id" => {
+                        if let Some(v) = parse_u32(value) {
+                            cfg.placeholder_non_solid_block_state_id = Some(v);
+                        }
+                    }
                     "placeholder_item_id" => {
-                        if let Ok(v) = value.parse::<i32>() {
+                        if let Some(v) = parse_i32(value) {
                             cfg.placeholder_item_id = Some(v);
                         }
                     }
                     "placeholder_entity_type_id" => {
-                        if let Ok(v) = value.parse::<i32>() {
+                        if let Some(v) = parse_i32(value) {
                             cfg.placeholder_entity_type_id = Some(v);
+                        }
+                    }
+                    "placeholder_entity_marker" => {
+                        if let Some(v) = parse_bool(value) {
+                            cfg.placeholder_entity_marker = Some(v);
+                        }
+                    }
+                    "placeholder_entity_small" => {
+                        if let Some(v) = parse_bool(value) {
+                            cfg.placeholder_entity_small = Some(v);
                         }
                     }
                     _ => {}
@@ -192,6 +258,26 @@ fn extract_quoted_strings(segment: &str, out: &mut Vec<String>) {
     }
 }
 
+fn parse_u32(value: &str) -> Option<u32> {
+    let cleaned: String = value.chars().filter(|&c| c != '_').collect();
+    cleaned.parse::<u32>().ok()
+}
+
+fn parse_i32(value: &str) -> Option<i32> {
+    let cleaned: String = value.chars().filter(|&c| c != '_').collect();
+    cleaned.parse::<i32>().ok()
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +318,63 @@ mod tests {
             cfg.match_configured_server("play.example.org").as_deref(),
             Some("play.example.org:25565")
         );
+    }
+
+    #[test]
+    fn parses_non_solid_and_entity_metadata_options() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            placeholder_block_state_id = 17_013
+            placeholder_non_solid_block_state_id = 16_832
+            placeholder_item_id = 6_91
+            placeholder_entity_type_id = 5
+            placeholder_entity_marker = true
+            placeholder_entity_small = FALSE
+            non_solid_block_patterns = [
+                "mymod:thin_*",
+                "pipe" # inline comment
+            ]
+            solid_block_patterns = ["mymod:torch_block", "create:encased_fluid_pipe"]
+            non_clickable_entity_patterns = [
+                "custommod:ghost_*",
+                "hologram"
+            ]
+            "#,
+        );
+        assert_eq!(cfg.placeholder_block_state_id, Some(17_013));
+        assert_eq!(cfg.placeholder_non_solid_block_state_id, Some(16_832));
+        assert_eq!(cfg.placeholder_item_id, Some(691));
+        assert_eq!(cfg.placeholder_entity_type_id, Some(5));
+        assert_eq!(cfg.placeholder_entity_marker, Some(true));
+        assert_eq!(cfg.placeholder_entity_small, Some(false));
+        assert_eq!(
+            cfg.non_solid_block_patterns,
+            vec!["mymod:thin_*".to_owned(), "pipe".to_owned()]
+        );
+        assert_eq!(
+            cfg.solid_block_patterns,
+            vec![
+                "mymod:torch_block".to_owned(),
+                "create:encased_fluid_pipe".to_owned()
+            ]
+        );
+        assert_eq!(
+            cfg.non_clickable_entity_patterns,
+            vec!["custommod:ghost_*".to_owned(), "hologram".to_owned()]
+        );
+    }
+
+    #[test]
+    fn ignores_invalid_scalar_and_bool_values() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            placeholder_non_solid_block_state_id = not_a_number
+            placeholder_entity_marker = maybe
+            placeholder_entity_small = 1
+            "#,
+        );
+        assert_eq!(cfg.placeholder_non_solid_block_state_id, None);
+        assert_eq!(cfg.placeholder_entity_marker, None);
+        assert_eq!(cfg.placeholder_entity_small, None);
     }
 }

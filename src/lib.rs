@@ -102,7 +102,7 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
         let mapper_tracker = Arc::clone(&entity_tracker);
         api::register_fallback_entity_mapper(move |resource_id: &str| {
             let mapped = entity_policy.map_entity(resource_id);
-            mapper_tracker.on_fallback_entity_mapped(resource_id, mapped);
+            mapper_tracker.on_fallback_entity_mapped(resource_id, mapped, &entity_policy);
             Some(mapped)
         });
 
@@ -114,9 +114,8 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
         });
 
         let data_tracker = Arc::clone(&entity_tracker);
-        let data_policy = Arc::clone(&policy);
         api::register_clientbound_play_filter(S2C_767_SET_ENTITY_DATA, move |session, payload| {
-            data_tracker.filter_set_entity_data(session, payload, &data_policy)
+            data_tracker.filter_set_entity_data(session, payload)
         });
 
         let remove_tracker = Arc::clone(&entity_tracker);

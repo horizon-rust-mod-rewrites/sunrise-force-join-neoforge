@@ -12,10 +12,23 @@
 //! `Entity` metadata (`0..=7`), strips everything else (including modded indices `>= 8`),
 //! stops cleanly on unknown/unsized serializers, and optionally injects
 //! `ArmorStand.DATA_CLIENT_FLAGS` (`index 15`, `BYTE`).
+//!
+//! # Retention & Bridge API Constraints
+//! - Each connection is keyed by `(std::thread::ThreadId, SessionKey)` so a delayed
+//!   `on_disconnect` cleanup from a previous connection on the same server/player/UUID
+//!   cannot clear a replacement connection's records.
+//! - Each tracked entity stores only its precomputed `Option<u8>` `ArmorStand` flags
+//!   (no heap-allocated resource IDs retained). Both per-session entity counts
+//!   ([`MAX_TRACKED_ENTITIES_PER_SESSION`]) and active session counts are bounded with
+//!   FIFO eviction; evicted IDs revert to unsanitized passthrough until re-spawned.
+//! - Because `sunrise_neoforge_bridge::api::PacketFilter` is strictly a 1-to-1 payload
+//!   replacement and cannot synthesize an extra packet during `ADD_ENTITY`, `ArmorStand`
+//!   flags are applied starting on the entity's first `SET_ENTITY_DATA` packet.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::thread::{self, ThreadId};
 
 use sunrise_neoforge_bridge::api::SessionInfo;
 
@@ -29,6 +42,11 @@ pub const S2C_767_RESPAWN: i32 = 0x47;
 pub const S2C_767_SET_ENTITY_DATA: i32 = 0x58;
 pub const S2C_767_START_CONFIGURATION: i32 = 0x69;
 pub const S2C_767_UPDATE_TAGS: i32 = 0x78;
+
+/// Maximum number of fallback-remapped entities retained per active session before FIFO eviction.
+pub const MAX_TRACKED_ENTITIES_PER_SESSION: usize = 4_096;
+/// Maximum number of distinct `(ThreadId, SessionKey)` entries retained before FIFO eviction.
+const MAX_TRACKED_SESSIONS: usize = 64;
 
 /// Sentinel terminating `SynchedEntityData` entry lists.
 const END_OF_DATA: u8 = 0xFF;
@@ -82,36 +100,129 @@ struct SessionKey {
     player_uuid: [u8; 16],
 }
 
-impl SessionKey {
-    fn from_session(session: &SessionInfo) -> Self {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ConnectionKey {
+    thread_id: ThreadId,
+    session: SessionKey,
+}
+
+impl ConnectionKey {
+    fn from_current_thread(session: &SessionInfo) -> Self {
         Self {
-            server_address: session.server_address.clone(),
-            player_name: session.player_name.clone(),
-            player_uuid: session.player_uuid,
+            thread_id: thread::current().id(),
+            session: SessionKey {
+                server_address: session.server_address.clone(),
+                player_name: session.player_name.clone(),
+                player_uuid: session.player_uuid,
+            },
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrackedFallbackEntity {
-    resource_id: String,
-    mapped_type_id: i32,
+#[derive(Debug, Default)]
+struct SessionEntities {
+    entities: HashMap<i32, Option<u8>>,
+    order: VecDeque<i32>,
+}
+
+impl SessionEntities {
+    fn insert(&mut self, entity_id: i32, armor_stand_flags: Option<u8>, max_entries: usize) {
+        if max_entries == 0 {
+            self.entities.clear();
+            self.order.clear();
+            return;
+        }
+        if let Some(existing) = self.entities.get_mut(&entity_id) {
+            *existing = armor_stand_flags;
+            return;
+        }
+        while self.entities.len() >= max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entities.clear();
+                break;
+            };
+            self.entities.remove(&oldest);
+        }
+        self.entities.insert(entity_id, armor_stand_flags);
+        self.order.push_back(entity_id);
+        if self.order.len() > max_entries.saturating_mul(2) {
+            self.order.retain(|id| self.entities.contains_key(id));
+        }
+    }
+
+    fn remove(&mut self, entity_id: i32) {
+        self.entities.remove(&entity_id);
+    }
+
+    fn get(&self, entity_id: i32) -> Option<Option<u8>> {
+        self.entities.get(&entity_id).copied()
+    }
+
+    #[cfg(test)]
+    fn order_len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TrackerState {
+    sessions: HashMap<ConnectionKey, SessionEntities>,
+    session_order: VecDeque<ConnectionKey>,
+}
+
+impl TrackerState {
+    fn entry_mut(&mut self, key: ConnectionKey) -> &mut SessionEntities {
+        if !self.sessions.contains_key(&key) {
+            while self.sessions.len() >= MAX_TRACKED_SESSIONS {
+                let Some(oldest) = self.session_order.pop_front() else {
+                    self.sessions.clear();
+                    break;
+                };
+                self.sessions.remove(&oldest);
+            }
+            self.session_order.push_back(key.clone());
+            self.sessions.insert(key.clone(), SessionEntities::default());
+            if self.session_order.len() > MAX_TRACKED_SESSIONS.saturating_mul(2) {
+                self.session_order.retain(|k| self.sessions.contains_key(k));
+            }
+        }
+        self.sessions.get_mut(&key).expect("session just inserted")
+    }
+
+    fn remove_session(&mut self, key: &ConnectionKey) {
+        self.sessions.remove(key);
+    }
 }
 
 thread_local! {
-    static PENDING_ADD_ENTITY: RefCell<Option<(SessionKey, i32)>> = const { RefCell::new(None) };
+    static PENDING_ADD_ENTITY: RefCell<Option<(ConnectionKey, i32)>> = const { RefCell::new(None) };
 }
 
 /// Tracks entities whose `ADD_ENTITY` (`0x01`) packet fell through to the fallback entity
 /// mapper so their `SET_ENTITY_DATA` (`0x58`) packets can be safely sanitized.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FallbackEntityTracker {
-    sessions: Mutex<HashMap<SessionKey, HashMap<i32, TrackedFallbackEntity>>>,
+    state: Mutex<TrackerState>,
+    max_entities_per_session: usize,
+}
+
+impl Default for FallbackEntityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FallbackEntityTracker {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_entities_per_session(MAX_TRACKED_ENTITIES_PER_SESSION)
+    }
+
+    /// Construct a tracker enforcing a custom per-session entity retention limit (FIFO eviction).
+    pub fn with_max_entities_per_session(max_entities_per_session: usize) -> Self {
+        Self {
+            state: Mutex::new(TrackerState::default()),
+            max_entities_per_session,
+        }
     }
 
     /// Clear any pending `ADD_ENTITY` correlation on the current thread.
@@ -133,10 +244,10 @@ impl FallbackEntityTracker {
         let Ok(entity_id) = r.varint() else {
             return;
         };
-        let key = SessionKey::from_session(session);
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entities) = guard.get_mut(&key) {
-            entities.remove(&entity_id);
+        let key = ConnectionKey::from_current_thread(session);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session_entities) = guard.sessions.get_mut(&key) {
+            session_entities.remove(entity_id);
         }
         drop(guard);
         PENDING_ADD_ENTITY.with(|slot| {
@@ -145,20 +256,24 @@ impl FallbackEntityTracker {
     }
 
     /// Correlate a fallback entity mapper invocation with the pending `ADD_ENTITY` spawn
-    /// on the current thread.
-    pub fn on_fallback_entity_mapped(&self, resource_id: &str, mapped_type_id: i32) {
+    /// on the current thread, precomputing optional `ArmorStand` flags from `policy`.
+    pub fn on_fallback_entity_mapped(
+        &self,
+        resource_id: &str,
+        mapped_type_id: i32,
+        policy: &FallbackPolicy,
+    ) {
         let pending = PENDING_ADD_ENTITY.with(|slot| slot.borrow_mut().take());
         let Some((key, entity_id)) = pending else {
             return;
         };
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(key).or_default().insert(
-            entity_id,
-            TrackedFallbackEntity {
-                resource_id: resource_id.to_owned(),
-                mapped_type_id,
-            },
-        );
+        let armor_stand_flags = (mapped_type_id == DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
+            .then(|| policy.armor_stand_client_flags(resource_id))
+            .flatten();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry_mut(key)
+            .insert(entity_id, armor_stand_flags, self.max_entities_per_session);
     }
 
     /// Drop tracked fallback entries for despawned entities from `REMOVE_ENTITIES` (`0x42`).
@@ -172,47 +287,39 @@ impl FallbackEntityTracker {
             return;
         }
         let count = (raw_count as usize).min(r.remaining());
-        let key = SessionKey::from_session(session);
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entities) = guard.get_mut(&key) else {
+        let key = ConnectionKey::from_current_thread(session);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session_entities) = guard.sessions.get_mut(&key) else {
             return;
         };
         for _ in 0..count {
             let Ok(entity_id) = r.varint() else {
                 break;
             };
-            entities.remove(&entity_id);
+            session_entities.remove(entity_id);
         }
     }
 
-    /// Clear all tracked fallback entities for a session (`LOGIN`, `RESPAWN`, disconnect).
+    /// Clear all tracked fallback entities for the current connection (`LOGIN`, `RESPAWN`, disconnect).
     pub fn clear_session(&self, session: &SessionInfo) {
         Self::clear_pending();
-        let key = SessionKey::from_session(session);
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&key);
+        let key = ConnectionKey::from_current_thread(session);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove_session(&key);
     }
 
     /// Sanitize a clientbound `SET_ENTITY_DATA` (`0x58`) packet when its entity ID was
     /// spawned through the fallback entity mapper. Returns `None` to leave vanilla and
     /// namespace-addon entities untouched.
-    pub fn filter_set_entity_data(
-        &self,
-        session: &SessionInfo,
-        payload: &[u8],
-        policy: &FallbackPolicy,
-    ) -> Option<Vec<u8>> {
+    pub fn filter_set_entity_data(&self, session: &SessionInfo, payload: &[u8]) -> Option<Vec<u8>> {
         Self::clear_pending();
         let mut r = SliceReader::new(payload);
         let entity_id = r.varint().ok()?;
-        let key = SessionKey::from_session(session);
-        let tracked = {
-            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(&key)?.get(&entity_id)?.clone()
+        let key = ConnectionKey::from_current_thread(session);
+        let armor_stand_flags = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.sessions.get(&key)?.get(entity_id)?
         };
-        let armor_stand_flags = (tracked.mapped_type_id == DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
-            .then(|| policy.armor_stand_client_flags(&tracked.resource_id))
-            .flatten();
         Some(sanitize_fallback_entity_data_767(payload, armor_stand_flags))
     }
 }
@@ -268,7 +375,7 @@ fn is_safe_base_entity_entry(index: u8, serializer: i32) -> bool {
         (index, serializer),
         (0, ser_767::BYTE)
             | (1, ser_767::INT)
-            | (2, ser_767::OPTIONAL_COMPONENT | ser_767::COMPONENT)
+            | (2, ser_767::OPTIONAL_COMPONENT)
             | (3, ser_767::BOOLEAN)
             | (4, ser_767::BOOLEAN)
             | (5, ser_767::BOOLEAN)
@@ -425,7 +532,7 @@ fn skip_nbt_payload(r: &mut SliceReader<'_>, tag: u8, depth: usize) -> Result<()
             if count > MAX_NBT_COLLECTION_LEN {
                 return Err(());
             }
-            if elem != 0 && count > r.remaining() {
+            if elem == 0 || count > r.remaining() {
                 return Err(());
             }
             for _ in 0..count {
@@ -637,6 +744,9 @@ mod tests {
 
         // Mismatched serializer on base slot 0 -> dropped.
         payload.extend_from_slice(&[0, ser_767::INT as u8, 5]);
+        // Non-optional COMPONENT (5) on base slot 2 -> dropped (vanilla 767 uses OPTIONAL_COMPONENT=6).
+        payload.extend_from_slice(&[2, ser_767::COMPONENT as u8]);
+        push_nbt_string(&mut payload, "WrongSerializer");
 
         // Modded entries covering complex 767 serializers -> all skipped & dropped.
         payload.extend_from_slice(&[15, ser_767::BYTE as u8, 0x04]); // modded slot 15
@@ -647,7 +757,13 @@ mod tests {
         payload.push(b'k');
         payload.extend_from_slice(&1u16.to_be_bytes());
         payload.push(b'v');
-        payload.push(0); // TAG_End
+        // Zero-length TAG_End list inside compound -> valid and skipped cleanly.
+        payload.push(9);
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.push(b'e');
+        payload.push(0); // TAG_End element type
+        payload.extend_from_slice(&0i32.to_be_bytes()); // len = 0
+        payload.push(0); // TAG_End closing compound
         payload.extend_from_slice(&[18, ser_767::VECTOR3 as u8]);
         payload.extend_from_slice(&[0u8; 12]);
         payload.extend_from_slice(&[19, ser_767::QUATERNION as u8]);
@@ -672,12 +788,35 @@ mod tests {
         assert_eq!(entries[0], (0, ser_767::BYTE, vec![0x20]));
         assert_eq!(entries[1].0, 1);
         assert_eq!(entries[2].0, 2);
+        assert_eq!(entries[2].1, ser_767::OPTIONAL_COMPONENT);
         assert_eq!(entries[3], (3, ser_767::BOOLEAN, vec![1]));
         assert_eq!(entries[4], (4, ser_767::BOOLEAN, vec![1]));
         assert_eq!(entries[5], (5, ser_767::BOOLEAN, vec![1]));
         assert_eq!(entries[6], (6, ser_767::POSE, vec![0]));
         assert_eq!(entries[7], (7, ser_767::INT, vec![12]));
         assert_eq!(entries[8], (15, ser_767::BYTE, vec![flags]));
+    }
+
+    #[test]
+    fn rejects_positive_length_tag_end_nbt_list_immediately() {
+        let mut payload = Vec::new();
+        push_varint(&mut payload, 9);
+        payload.extend_from_slice(&[0, ser_767::BYTE as u8, 0x20]);
+        // Slot 16 COMPOUND_TAG carrying TAG_List(elem=TAG_End, len=262_144).
+        payload.extend_from_slice(&[16, ser_767::COMPOUND_TAG as u8, 9, 0]);
+        payload.extend_from_slice(&(MAX_NBT_COLLECTION_LEN as i32).to_be_bytes());
+        payload.push(END_OF_DATA);
+
+        let out = sanitize_fallback_entity_data_767(&payload, Some(ARMOR_STAND_FLAG_MARKER));
+        let (entity_id, entries) = parse_entries(&out);
+        assert_eq!(entity_id, 9);
+        assert_eq!(
+            entries,
+            vec![
+                (0, ser_767::BYTE, vec![0x20]),
+                (15, ser_767::BYTE, vec![ARMOR_STAND_FLAG_MARKER]),
+            ]
+        );
     }
 
     #[test]
@@ -726,9 +865,13 @@ mod tests {
 
         // Fallback entity spawn sets pending and tracks entity 10.
         tracker.on_add_entity(&session, &add_10);
-        tracker.on_fallback_entity_mapped("mod_x:magic_projectile", DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID);
+        tracker.on_fallback_entity_mapped(
+            "mod_x:magic_projectile",
+            DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+            &policy,
+        );
         let filtered = tracker
-            .filter_set_entity_data(&session, &meta_10, &policy)
+            .filter_set_entity_data(&session, &meta_10)
             .expect("fallback entity metadata must be sanitized");
         let (_, entries) = parse_entries(&filtered);
         assert_eq!(
@@ -752,24 +895,156 @@ mod tests {
         push_varint(&mut add_11, 11);
         tracker.on_add_entity(&session, &add_11);
         FallbackEntityTracker::clear_pending();
-        tracker.on_fallback_entity_mapped("mod_x:magic_projectile", DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID);
+        tracker.on_fallback_entity_mapped(
+            "mod_x:magic_projectile",
+            DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+            &policy,
+        );
         let mut meta_11 = Vec::new();
         push_varint(&mut meta_11, 11);
         meta_11.push(END_OF_DATA);
-        assert_eq!(tracker.filter_set_entity_data(&session, &meta_11, &policy), None);
+        assert_eq!(tracker.filter_set_entity_data(&session, &meta_11), None);
 
         // REMOVE_ENTITIES stops tracking entity 10.
         let mut remove = Vec::new();
         push_varint(&mut remove, 1);
         push_varint(&mut remove, 10);
         tracker.on_remove_entities(&session, &remove);
-        assert_eq!(tracker.filter_set_entity_data(&session, &meta_10, &policy), None);
+        assert_eq!(tracker.filter_set_entity_data(&session, &meta_10), None);
 
         // Re-track and clear entire session.
         tracker.on_add_entity(&session, &add_10);
-        tracker.on_fallback_entity_mapped("alexsmobs:grizzly_bear", DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID);
-        assert!(tracker.filter_set_entity_data(&session, &meta_10, &policy).is_some());
+        tracker.on_fallback_entity_mapped(
+            "alexsmobs:grizzly_bear",
+            DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+            &policy,
+        );
+        assert!(tracker.filter_set_entity_data(&session, &meta_10).is_some());
         tracker.clear_session(&session);
-        assert_eq!(tracker.filter_set_entity_data(&session, &meta_10, &policy), None);
+        assert_eq!(tracker.filter_set_entity_data(&session, &meta_10), None);
+    }
+
+    #[test]
+    fn tracker_isolates_overlapping_reconnects_by_thread() {
+        use std::sync::{Arc, Barrier};
+
+        let tracker = Arc::new(FallbackEntityTracker::new());
+        let policy = Arc::new(FallbackPolicy::from_config(&ModConfig::default()));
+        let session = SessionInfo::new("play.example.org:25565", "Tester", [9u8; 16]);
+        let after_old_clear = Arc::new(Barrier::new(2));
+        let after_new_track = Arc::new(Barrier::new(2));
+
+        let mut add = Vec::new();
+        push_varint(&mut add, 77);
+        let mut meta = Vec::new();
+        push_varint(&mut meta, 77);
+        meta.extend_from_slice(&[0, ser_767::BYTE as u8, 0x01]);
+        meta.extend_from_slice(&[12, ser_767::INT as u8, 42]);
+        meta.push(END_OF_DATA);
+
+        let old_tracker = Arc::clone(&tracker);
+        let old_policy = Arc::clone(&policy);
+        let old_session = session.clone();
+        let old_add = add.clone();
+        let old_b1 = Arc::clone(&after_new_track);
+        let old_b2 = Arc::clone(&after_old_clear);
+        let old_conn = thread::spawn(move || {
+            old_tracker.on_add_entity(&old_session, &old_add);
+            old_tracker.on_fallback_entity_mapped(
+                "alexsmobs:grizzly_bear",
+                DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+                &old_policy,
+            );
+            old_b1.wait();
+            old_tracker.clear_session(&old_session);
+            old_b2.wait();
+        });
+
+        let new_tracker = Arc::clone(&tracker);
+        let new_policy = Arc::clone(&policy);
+        let new_session = session;
+        let new_conn = thread::spawn(move || {
+            new_tracker.on_add_entity(&new_session, &add);
+            new_tracker.on_fallback_entity_mapped(
+                "mod_x:magic_projectile",
+                DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+                &new_policy,
+            );
+            after_new_track.wait();
+            after_old_clear.wait();
+            let filtered = new_tracker
+                .filter_set_entity_data(&new_session, &meta)
+                .expect("old connection disconnect must not clear replacement connection");
+            let (_, entries) = parse_entries(&filtered);
+            assert_eq!(
+                entries,
+                vec![
+                    (0, ser_767::BYTE, vec![0x01]),
+                    (
+                        15,
+                        ser_767::BYTE,
+                        vec![
+                            ARMOR_STAND_FLAG_SMALL
+                                | ARMOR_STAND_FLAG_NO_BASE_PLATE
+                                | ARMOR_STAND_FLAG_MARKER
+                        ]
+                    ),
+                ]
+            );
+        });
+
+        old_conn.join().unwrap();
+        new_conn.join().unwrap();
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_and_compacts_order_queue() {
+        let tracker = FallbackEntityTracker::with_max_entities_per_session(2);
+        let policy = FallbackPolicy::from_config(&ModConfig::default());
+        let session = SessionInfo::new("cap.example.org:25565", "Tester", [2u8; 16]);
+
+        let make_id = |id: i32| {
+            let mut buf = Vec::new();
+            push_varint(&mut buf, id);
+            buf
+        };
+        let make_meta = |id: i32| {
+            let mut buf = make_id(id);
+            buf.push(END_OF_DATA);
+            buf
+        };
+
+        for id in [1, 2, 3] {
+            tracker.on_add_entity(&session, &make_id(id));
+            tracker.on_fallback_entity_mapped(
+                "alexsmobs:grizzly_bear",
+                DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+                &policy,
+            );
+        }
+
+        // Entity 1 evicted FIFO; 2 and 3 remain tracked.
+        assert_eq!(tracker.filter_set_entity_data(&session, &make_meta(1)), None);
+        assert!(tracker.filter_set_entity_data(&session, &make_meta(2)).is_some());
+        assert!(tracker.filter_set_entity_data(&session, &make_meta(3)).is_some());
+
+        // Churn spawn/remove to verify FIFO order queue stays compacted.
+        for id in 10..60 {
+            tracker.on_add_entity(&session, &make_id(id));
+            tracker.on_fallback_entity_mapped(
+                "alexsmobs:grizzly_bear",
+                DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+                &policy,
+            );
+            let mut rem = Vec::new();
+            push_varint(&mut rem, 1);
+            push_varint(&mut rem, id);
+            tracker.on_remove_entities(&session, &rem);
+        }
+        let key = ConnectionKey::from_current_thread(&session);
+        let guard = tracker.state.lock().unwrap();
+        let session_entities = guard.sessions.get(&key).unwrap();
+        assert!(session_entities.entities.len() <= 2);
+        assert!(session_entities.order_len() <= 4);
     }
 }

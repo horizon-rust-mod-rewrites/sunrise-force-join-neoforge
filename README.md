@@ -8,7 +8,7 @@ A native Sunrise `26.3` plugin mod built on top of [`sunrise-neoforge-bridge`](h
 
 - **Fallback channel probing (`register_channel_probe_provider`)**: When a NeoForge server rejects channel negotiation because of unrecognized modded channels, this mod parses the missing channel IDs, expected versions, and flows and feeds them back into `sunrise_neoforge_bridge` for subsequent connection attempts.
 - **Fallback content placeholders (`register_fallback_block_mapper`, `register_fallback_item_mapper`, `register_fallback_entity_mapper`)**: Maps unclaimed modded block states, items, and entity types to safe Sunrise `26.3` placeholders (preventing client crashes or disconnects), including a pass-through non-solid block placeholder (`minecraft:structure_void`, state `16832`) for crops, plants, carpets, torches, cables, and pipes.
-- **Fallback entity metadata sanitization (`register_clientbound_play_filter`)**: Tracks entities spawned through the fallback entity mapper, strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and marks small/non-clickable entities (projectiles, seats, displays) with `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags.
+- **Fallback entity metadata sanitization (`register_clientbound_play_filter`)**: Tracks entities spawned through the fallback entity mapper (bounded FIFO retention per connection thread), strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and marks small/non-clickable entities (projectiles, seats, displays) with `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags once the server sends the entity's first `SET_ENTITY_DATA` packet (because `sunrise_neoforge_bridge` filters rewrite packets 1-to-1 and cannot inject extra packets from `ADD_ENTITY`).
 - **Optional auto-proxy server list (`register_server_matcher`)**: Lets you list NeoForge servers in `sunrise-force-join-neoforge.toml` so you don't have to prefix them with `nf://`.
 
 Because `sunrise_neoforge_bridge` always checks namespace-specific addons first, installing real Sunrise ports alongside this mod (for example, a Create or server-password addon) automatically overrides the fallback placeholders for those mods.
@@ -40,7 +40,8 @@ servers = [
 # solid_block_patterns = ["mymod:torch_block"]
 
 # Optional: control ArmorStand flags on fallback-remapped entities
-# (omitted = auto-detect projectiles, seats, anchors, and displays)
+# (omitted = auto-detect projectiles, seats, anchors, and displays;
+#  applied starting on the entity's first SET_ENTITY_DATA packet)
 # placeholder_entity_marker = true
 # placeholder_entity_small = true
 # non_clickable_entity_patterns = ["mymod:ghost_*"]

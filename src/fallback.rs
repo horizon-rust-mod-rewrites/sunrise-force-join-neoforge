@@ -256,6 +256,34 @@ pub fn is_heuristic_non_solid_block(resource_id: &str) -> bool {
                 | "pedestal"
                 | "altar"
                 | "column"
+                | "cooker"
+                | "stove"
+                | "oven"
+                | "brazier"
+                | "press"
+                | "pump"
+                | "valve"
+                | "boiler"
+                | "kiln"
+                | "smelter"
+                | "mill"
+                | "crusher"
+                | "grinder"
+                | "mixer"
+                | "burner"
+                | "heater"
+                | "reactor"
+                | "turbine"
+                | "compressor"
+                | "extractor"
+                | "collector"
+                | "spawner"
+                | "dispenser"
+                | "dropper"
+                | "hopper"
+                | "crafter"
+                | "cauldron"
+                | "anvil"
         ) {
             return false;
         }
@@ -534,6 +562,10 @@ mod tests {
             "mymod:brass_door",
             "mymod:hatch_trapdoor",
             "mymod:oak_gate",
+            "mymod:rice_cooker",
+            "mymod:fire_brazier",
+            "mymod:pipe_press",
+            "mymod:reed_mill",
             "unknown:block_state_30000",
         ] {
             assert_eq!(

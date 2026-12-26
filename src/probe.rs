@@ -161,10 +161,11 @@ fn extract_resource_locations(text: &str) -> Vec<String> {
         c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'')
     }) {
         let tok = raw_tok.trim_end_matches([':', '.']);
-        if let Some((ns, path)) = tok.split_once(':') {
-            if is_valid_namespace(ns) && is_valid_path(path) {
-                out.push(format!("{ns}:{path}"));
-            }
+        if let Some((ns, path)) = tok.split_once(':')
+            && is_valid_namespace(ns)
+            && is_valid_path(path)
+        {
+            out.push(format!("{ns}:{path}"));
         }
     }
     out
@@ -198,26 +199,25 @@ fn extract_expected_version(detail: &str) -> Option<String> {
     let lower = detail.to_ascii_lowercase();
     // NeoForge raw translation key (NetworkComponentNegotiator.java:183):
     // `neoforge.network.negotiation.failure.version.mismatch <client_ver> <server_ver>`
-    for raw_marker in ["version.mismatch "] {
-        if let Some(pos) = lower.find(raw_marker) {
-            let after = detail[pos + raw_marker.len()..].trim_start();
-            let mut tokens = after.split_whitespace().filter_map(|raw| {
-                let cleaned: String = raw
-                    .trim_start_matches(['"', '\'', '(', '[', ':'])
-                    .chars()
-                    .take_while(|c| !matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
-                    .collect();
-                if cleaned.is_empty() {
-                    None
-                } else {
-                    Some(cleaned)
-                }
-            });
-            let first = tokens.next();
-            let second = tokens.next();
-            if let Some(server_ver) = second.or(first) {
-                return Some(server_ver);
+    let raw_marker = "version.mismatch ";
+    if let Some(pos) = lower.find(raw_marker) {
+        let after = detail[pos + raw_marker.len()..].trim_start();
+        let mut tokens = after.split_whitespace().filter_map(|raw| {
+            let cleaned: String = raw
+                .trim_start_matches(['"', '\'', '(', '[', ':'])
+                .chars()
+                .take_while(|c| !matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
             }
+        });
+        let first = tokens.next();
+        let second = tokens.next();
+        if let Some(server_ver) = second.or(first) {
+            return Some(server_ver);
         }
     }
 

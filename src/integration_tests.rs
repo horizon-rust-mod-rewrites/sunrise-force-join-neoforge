@@ -327,6 +327,18 @@ fn encode_remove_entities(ids: &[i32]) -> Vec<u8> {
     p
 }
 
+fn decode_remove_entities_777(payload: &[u8]) -> Vec<i32> {
+    let mut r = Reader::new(payload);
+    let count = r.varint();
+    assert!(count >= 0);
+    let mut ids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        ids.push(r.varint());
+    }
+    assert_eq!(r.remaining(), 0);
+    ids
+}
+
 fn decode_block_update_777(payload: &[u8]) -> (i64, i32) {
     let mut r = Reader::new(payload);
     let pos = r.i64();
@@ -622,6 +634,13 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         meta_505.push(0xFF);
         write_frame(&mut sock, S2C_767_SET_ENTITY_DATA, &meta_505).unwrap();
         write_frame(&mut sock, S2C_767_REMOVE_ENTITIES, &encode_remove_entities(&[504])).unwrap();
+        let mut meta_505_after = Vec::new();
+        push_varint(&mut meta_505_after, 505);
+        meta_505_after.extend_from_slice(&[9, 3]);
+        meta_505_after.extend_from_slice(&16.0f32.to_be_bytes());
+        meta_505_after.extend_from_slice(&[16, 8, 0]);
+        meta_505_after.push(0xFF);
+        write_frame(&mut sock, S2C_767_SET_ENTITY_DATA, &meta_505_after).unwrap();
 
         // Keep socket alive until client reads all packets and sends keep-alive ack (0x18 in 777).
         let _ = read_frame(&mut sock);
@@ -818,8 +837,9 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     );
 
     // 11. Assert Entity 501 removed and respawned as vanilla zombie
-    let (id, _rem) = read_frame(&mut client).unwrap();
+    let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_777_REMOVE_ENTITIES);
+    assert_eq!(decode_remove_entities_777(&p), vec![501]);
 
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_777_ADD_ENTITY);
@@ -857,8 +877,22 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         )
     );
 
-    let (id, _rem) = read_frame(&mut client).unwrap();
+    let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_777_REMOVE_ENTITIES);
+    assert_eq!(decode_remove_entities_777(&p), vec![504]);
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(
+        decode_set_entity_data_777(&p),
+        (
+            505,
+            vec![
+                (9, 3, MetaValue::Float(16.0)),
+                (16, 8, MetaValue::Bool(false))
+            ]
+        )
+    );
 
     // Signal server to exit cleanly.
     drop(client);

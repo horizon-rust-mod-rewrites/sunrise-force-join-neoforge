@@ -38,18 +38,6 @@ servers = [
 # Optional: generic category-aware item placeholders (default = true)
 # category_item_placeholders = true
 
-# Optional: override placeholder IDs per item category
-# [item_category_placeholders]
-# helmet = 1068       # minecraft:leather_helmet
-# chestplate = 1069   # minecraft:leather_chestplate
-# leggings = 1070     # minecraft:leather_leggings
-# boots = 1071        # minecraft:leather_boots
-# sword = 1045        # minecraft:iron_sword
-
-# Optional: ordered pattern-to-item-ID overrides (first match wins; supports '*' wildcards)
-# [item_placeholder_overrides]
-# "mymod:*_wand" = 1060
-
 # Optional: customize non-solid block classification (supports "ns:path", "ns:*", "ns:prefix*", or substring)
 # non_solid_block_patterns = ["mymod:thin_*"]
 # solid_block_patterns = ["mymod:torch_block"]
@@ -60,6 +48,19 @@ servers = [
 # placeholder_entity_marker = true
 # placeholder_entity_small = true
 # non_clickable_entity_patterns = ["mymod:ghost_*"]
+
+# Optional: override placeholder IDs per item category
+# (keep TOML tables after all root-level options above)
+# [item_category_placeholders]
+# helmet = 1068       # minecraft:leather_helmet
+# chestplate = 1069   # minecraft:leather_chestplate
+# leggings = 1070     # minecraft:leather_leggings
+# boots = 1071        # minecraft:leather_boots
+# sword = 1045        # minecraft:iron_sword
+
+# Optional: ordered pattern-to-item-ID overrides (first match wins; supports '*' wildcards)
+# [item_placeholder_overrides]
+# "mymod:*_wand" = 1060
 ```
 
 ## Building from Source

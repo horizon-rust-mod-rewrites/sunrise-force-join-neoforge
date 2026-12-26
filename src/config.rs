@@ -501,4 +501,50 @@ mod tests {
         let cfg = ModConfig::parse_toml("category_item_placeholders = TRUE\n");
         assert_eq!(cfg.category_item_placeholders, Some(true));
     }
+
+    #[test]
+    fn parses_full_readme_layout_with_tables_at_bottom() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            servers = ["play.example.org:25565"]
+            placeholder_block_state_id = 17013
+            placeholder_non_solid_block_state_id = 16832
+            placeholder_item_id = 691
+            placeholder_entity_type_id = 5
+            category_item_placeholders = true
+            non_solid_block_patterns = ["mymod:thin_*"]
+            solid_block_patterns = ["mymod:torch_block"]
+            placeholder_entity_marker = true
+            placeholder_entity_small = false
+            non_clickable_entity_patterns = ["mymod:ghost_*"]
+
+            [item_category_placeholders]
+            helmet = 1068
+            sword = 1045
+
+            [item_placeholder_overrides]
+            "mymod:*_wand" = 1060
+            "#,
+        );
+        assert_eq!(cfg.servers, vec!["play.example.org:25565".to_owned()]);
+        assert_eq!(cfg.placeholder_block_state_id, Some(17013));
+        assert_eq!(cfg.placeholder_non_solid_block_state_id, Some(16832));
+        assert_eq!(cfg.placeholder_item_id, Some(691));
+        assert_eq!(cfg.placeholder_entity_type_id, Some(5));
+        assert_eq!(cfg.category_item_placeholders, Some(true));
+        assert_eq!(cfg.non_solid_block_patterns, vec!["mymod:thin_*".to_owned()]);
+        assert_eq!(cfg.solid_block_patterns, vec!["mymod:torch_block".to_owned()]);
+        assert_eq!(cfg.placeholder_entity_marker, Some(true));
+        assert_eq!(cfg.placeholder_entity_small, Some(false));
+        assert_eq!(
+            cfg.non_clickable_entity_patterns,
+            vec!["mymod:ghost_*".to_owned()]
+        );
+        assert_eq!(cfg.item_category_placeholders.get("helmet"), Some(&1068));
+        assert_eq!(cfg.item_category_placeholders.get("sword"), Some(&1045));
+        assert_eq!(
+            cfg.item_placeholder_overrides,
+            vec![("mymod:*_wand".to_owned(), 1060)]
+        );
+    }
 }

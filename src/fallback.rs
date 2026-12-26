@@ -8,6 +8,8 @@
 //! All default IDs below are verified **Sunrise 26.3 (protocol `777`)** numeric IDs,
 //! because `sunrise_neoforge_bridge` forwards fallback mapper outputs directly to Sunrise.
 
+use std::collections::BTreeMap;
+
 use crate::config::ModConfig;
 
 /// Default fallback vanilla Sunrise 26.3 (protocol `777`) block state ID
@@ -26,6 +28,28 @@ pub const DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID: u32 = 16_832;
 /// `sunrise-force-join-neoforge.toml`.
 pub const DEFAULT_PLACEHOLDER_ITEM_ID: i32 = 691;
 
+/// Default Sunrise 26.3 (`777`) category placeholder item IDs (verified against `ITEM_NAME_TO_777`).
+pub const DEFAULT_HELMET_PLACEHOLDER_ITEM_ID: i32 = 1_068; // minecraft:leather_helmet
+pub const DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID: i32 = 1_069; // minecraft:leather_chestplate
+pub const DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID: i32 = 1_070; // minecraft:leather_leggings
+pub const DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID: i32 = 1_071; // minecraft:leather_boots
+pub const DEFAULT_SWORD_PLACEHOLDER_ITEM_ID: i32 = 1_045; // minecraft:iron_sword
+pub const DEFAULT_PICKAXE_PLACEHOLDER_ITEM_ID: i32 = 1_047; // minecraft:iron_pickaxe
+pub const DEFAULT_AXE_PLACEHOLDER_ITEM_ID: i32 = 1_048; // minecraft:iron_axe
+pub const DEFAULT_SHOVEL_PLACEHOLDER_ITEM_ID: i32 = 1_046; // minecraft:iron_shovel
+pub const DEFAULT_HOE_PLACEHOLDER_ITEM_ID: i32 = 1_049; // minecraft:iron_hoe
+pub const DEFAULT_BOW_PLACEHOLDER_ITEM_ID: i32 = 1_008; // minecraft:bow
+pub const DEFAULT_SHIELD_PLACEHOLDER_ITEM_ID: i32 = 1_446; // minecraft:shield
+pub const DEFAULT_FOOD_PLACEHOLDER_ITEM_ID: i32 = 1_007; // minecraft:apple
+pub const DEFAULT_POTION_PLACEHOLDER_ITEM_ID: i32 = 1_271; // minecraft:potion
+pub const DEFAULT_BOOK_PLACEHOLDER_ITEM_ID: i32 = 1_146; // minecraft:book
+pub const DEFAULT_MUSIC_DISC_PLACEHOLDER_ITEM_ID: i32 = 1_460; // minecraft:music_disc_13
+pub const DEFAULT_SPAWN_EGG_PLACEHOLDER_ITEM_ID: i32 = 1_282; // minecraft:pig_spawn_egg
+pub const DEFAULT_INGOT_PLACEHOLDER_ITEM_ID: i32 = 1_018; // minecraft:iron_ingot
+pub const DEFAULT_NUGGET_PLACEHOLDER_ITEM_ID: i32 = 1_456; // minecraft:iron_nugget
+pub const DEFAULT_GEM_PLACEHOLDER_ITEM_ID: i32 = 1_012; // minecraft:diamond
+pub const DEFAULT_DUST_PLACEHOLDER_ITEM_ID: i32 = 1_189; // minecraft:glowstone_dust
+
 /// Safe vanilla Sunrise 26.3 (protocol `777`) entity type ID (`minecraft:armor_stand`,
 /// protocol ID `5`) used when a server spawns an unknown modded entity type not claimed
 /// by any addon mod.
@@ -39,6 +63,86 @@ pub const ARMOR_STAND_FLAG_SHOW_ARMS: u8 = 0x04;
 pub const ARMOR_STAND_FLAG_NO_BASE_PLATE: u8 = 0x08;
 /// `ArmorStand.DATA_CLIENT_FLAGS` (index `15`, `BYTE`): marker (zero clickable hitbox).
 pub const ARMOR_STAND_FLAG_MARKER: u8 = 0x10;
+
+/// Generic, mod-agnostic item placeholder categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ItemCategory {
+    Helmet,
+    Chestplate,
+    Leggings,
+    Boots,
+    Sword,
+    Pickaxe,
+    Axe,
+    Shovel,
+    Hoe,
+    Bow,
+    Shield,
+    Food,
+    Potion,
+    Book,
+    MusicDisc,
+    SpawnEgg,
+    Ingot,
+    Nugget,
+    Gem,
+    Dust,
+}
+
+impl ItemCategory {
+    /// Return the default Sunrise 26.3 (`777`) vanilla item ID for this category.
+    pub fn default_placeholder_item_id(self) -> i32 {
+        match self {
+            Self::Helmet => DEFAULT_HELMET_PLACEHOLDER_ITEM_ID,
+            Self::Chestplate => DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID,
+            Self::Leggings => DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID,
+            Self::Boots => DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID,
+            Self::Sword => DEFAULT_SWORD_PLACEHOLDER_ITEM_ID,
+            Self::Pickaxe => DEFAULT_PICKAXE_PLACEHOLDER_ITEM_ID,
+            Self::Axe => DEFAULT_AXE_PLACEHOLDER_ITEM_ID,
+            Self::Shovel => DEFAULT_SHOVEL_PLACEHOLDER_ITEM_ID,
+            Self::Hoe => DEFAULT_HOE_PLACEHOLDER_ITEM_ID,
+            Self::Bow => DEFAULT_BOW_PLACEHOLDER_ITEM_ID,
+            Self::Shield => DEFAULT_SHIELD_PLACEHOLDER_ITEM_ID,
+            Self::Food => DEFAULT_FOOD_PLACEHOLDER_ITEM_ID,
+            Self::Potion => DEFAULT_POTION_PLACEHOLDER_ITEM_ID,
+            Self::Book => DEFAULT_BOOK_PLACEHOLDER_ITEM_ID,
+            Self::MusicDisc => DEFAULT_MUSIC_DISC_PLACEHOLDER_ITEM_ID,
+            Self::SpawnEgg => DEFAULT_SPAWN_EGG_PLACEHOLDER_ITEM_ID,
+            Self::Ingot => DEFAULT_INGOT_PLACEHOLDER_ITEM_ID,
+            Self::Nugget => DEFAULT_NUGGET_PLACEHOLDER_ITEM_ID,
+            Self::Gem => DEFAULT_GEM_PLACEHOLDER_ITEM_ID,
+            Self::Dust => DEFAULT_DUST_PLACEHOLDER_ITEM_ID,
+        }
+    }
+
+    /// Parse a category key from `[item_category_placeholders]` case-insensitively.
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "helmet" => Some(Self::Helmet),
+            "chestplate" => Some(Self::Chestplate),
+            "leggings" => Some(Self::Leggings),
+            "boots" => Some(Self::Boots),
+            "sword" => Some(Self::Sword),
+            "pickaxe" => Some(Self::Pickaxe),
+            "axe" => Some(Self::Axe),
+            "shovel" => Some(Self::Shovel),
+            "hoe" => Some(Self::Hoe),
+            "bow" => Some(Self::Bow),
+            "shield" => Some(Self::Shield),
+            "food" => Some(Self::Food),
+            "potion" => Some(Self::Potion),
+            "book" => Some(Self::Book),
+            "music_disc" => Some(Self::MusicDisc),
+            "spawn_egg" => Some(Self::SpawnEgg),
+            "ingot" => Some(Self::Ingot),
+            "nugget" => Some(Self::Nugget),
+            "gem" => Some(Self::Gem),
+            "dust" => Some(Self::Dust),
+            _ => None,
+        }
+    }
+}
 
 /// Resolved fallback placeholder IDs from defaults + optional user config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +176,9 @@ pub struct FallbackPolicy {
     pub ids: FallbackIds,
     pub non_solid_block_patterns: Vec<String>,
     pub solid_block_patterns: Vec<String>,
+    pub category_item_placeholders: bool,
+    pub item_category_placeholders: BTreeMap<ItemCategory, i32>,
+    pub item_placeholder_overrides: Vec<(String, i32)>,
     pub entity_marker: Option<bool>,
     pub entity_small: Option<bool>,
     pub non_clickable_entity_patterns: Vec<String>,
@@ -79,10 +186,18 @@ pub struct FallbackPolicy {
 
 impl FallbackPolicy {
     pub fn from_config(cfg: &ModConfig) -> Self {
+        let item_category_placeholders = cfg
+            .item_category_placeholders
+            .iter()
+            .filter_map(|(k, &v)| ItemCategory::from_config_key(k).map(|cat| (cat, v)))
+            .collect();
         Self {
             ids: FallbackIds::from_config(cfg),
             non_solid_block_patterns: cfg.non_solid_block_patterns.clone(),
             solid_block_patterns: cfg.solid_block_patterns.clone(),
+            category_item_placeholders: cfg.category_item_placeholders.unwrap_or(true),
+            item_category_placeholders,
+            item_placeholder_overrides: cfg.item_placeholder_overrides.clone(),
             entity_marker: cfg.placeholder_entity_marker,
             entity_small: cfg.placeholder_entity_small,
             non_clickable_entity_patterns: cfg.non_clickable_entity_patterns.clone(),
@@ -115,7 +230,23 @@ impl FallbackPolicy {
         is_heuristic_non_solid_block(resource_id)
     }
 
-    pub fn map_item(&self, _resource_id: &str) -> i32 {
+    pub fn map_item(&self, resource_id: &str) -> i32 {
+        if let Some((_, item_id)) = self
+            .item_placeholder_overrides
+            .iter()
+            .find(|(pattern, _)| matches_resource_pattern(resource_id, pattern))
+        {
+            return *item_id;
+        }
+        if self.category_item_placeholders
+            && let Some(category) = classify_heuristic_item(resource_id)
+        {
+            return self
+                .item_category_placeholders
+                .get(&category)
+                .copied()
+                .unwrap_or_else(|| category.default_placeholder_item_id());
+        }
         self.ids.item_id
     }
 
@@ -154,9 +285,10 @@ impl FallbackPolicy {
 /// Match a resource ID (`"namespace:path"`) against a case-insensitive user pattern.
 ///
 /// - `"*"` matches everything.
-/// - Patterns containing `':'`: trailing `'*'` matches prefix on full ID; otherwise exact match.
-/// - Patterns without `':'`: match against the path portion (trailing `'*'` prefix,
-///   leading `'*'` suffix, otherwise substring).
+/// - Patterns containing `':'`: match namespace and path separately when `'*'` is present,
+///   otherwise exact match on the full ID.
+/// - Patterns without `':'`: match against the path portion (wildcard `'*'` anywhere when
+///   present, otherwise substring).
 pub fn matches_resource_pattern(resource_id: &str, pattern: &str) -> bool {
     let pat = pattern.trim().to_ascii_lowercase();
     if pat.is_empty() {
@@ -166,22 +298,226 @@ pub fn matches_resource_pattern(resource_id: &str, pattern: &str) -> bool {
         return true;
     }
     let id = resource_id.trim().to_ascii_lowercase();
-    if pat.contains(':') {
-        if let Some(prefix) = pat.strip_suffix('*') {
-            id.starts_with(prefix)
+    if let Some((pat_ns, pat_path)) = pat.split_once(':') {
+        if pat.contains('*') {
+            let Some((id_ns, id_path)) = id.split_once(':') else {
+                return false;
+            };
+            matches_wildcard(id_ns, pat_ns) && matches_wildcard(id_path, pat_path)
         } else {
             id == pat
         }
     } else {
         let path = id.split_once(':').map_or(id.as_str(), |(_, p)| p);
-        if let Some(prefix) = pat.strip_suffix('*') {
-            path.starts_with(prefix)
-        } else if let Some(suffix) = pat.strip_prefix('*') {
-            path.ends_with(suffix)
+        if pat.contains('*') {
+            matches_wildcard(path, &pat)
         } else {
             path.contains(&pat)
         }
     }
+}
+
+fn matches_wildcard(text: &str, pattern: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(last) = parts.next_back() else {
+        return text == first;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    for middle in parts {
+        if middle.is_empty() {
+            continue;
+        }
+        let Some(idx) = rest.find(middle) else {
+            return false;
+        };
+        rest = &rest[idx + middle.len()..];
+    }
+    rest.ends_with(last)
+}
+
+/// Generic, mod-agnostic heuristic classification for fallback item placeholders.
+pub fn classify_heuristic_item(resource_id: &str) -> Option<ItemCategory> {
+    let id = resource_id.trim().to_ascii_lowercase();
+    let path = id.split_once(':').map_or(id.as_str(), |(_, p)| p);
+    if path.is_empty()
+        || path
+            .strip_prefix("item_")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    let tokens: Vec<&str> = path.split(['_', '/']).filter(|t| !t.is_empty()).collect();
+    let &last = tokens.last()?;
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+
+    // Exclude structural/block/template/part items so they keep the generic cube placeholder.
+    if tokens.iter().any(|t| matches!(*t, "encased" | "potted")) {
+        return None;
+    }
+    if matches!(
+        last,
+        "block"
+            | "blocks"
+            | "ore"
+            | "crate"
+            | "bale"
+            | "bag"
+            | "sack"
+            | "barrel"
+            | "chest"
+            | "casing"
+            | "planks"
+            | "log"
+            | "logs"
+            | "wood"
+            | "leaves"
+            | "sapling"
+            | "stairs"
+            | "slab"
+            | "wall"
+            | "fence"
+            | "door"
+            | "trapdoor"
+            | "gate"
+            | "brick"
+            | "bricks"
+            | "tile"
+            | "tiles"
+            | "pillar"
+            | "stand"
+            | "rack"
+            | "shelf"
+            | "bookshelf"
+            | "table"
+            | "cabinet"
+            | "pedestal"
+            | "statue"
+            | "box"
+            | "frame"
+            | "sign"
+            | "banner"
+            | "carpet"
+            | "template"
+            | "trim"
+            | "pattern"
+            | "sherd"
+            | "upgrade"
+            | "mold"
+            | "cast"
+            | "head"
+            | "blade"
+            | "handle"
+            | "grip"
+            | "binding"
+            | "rod"
+            | "shaft"
+            | "gear"
+            | "plate"
+            | "sheet"
+            | "wire"
+            | "pipe"
+            | "cable"
+            | "machine"
+            | "furnace"
+            | "press"
+            | "mill"
+            | "grinder"
+            | "crusher"
+            | "mixer"
+            | "tank"
+            | "lamp"
+            | "lantern"
+            | "torch"
+            | "bush"
+            | "crop"
+            | "crops"
+            | "plant"
+            | "vine"
+            | "flower"
+            | "seeds"
+            | "seed"
+            | "cauldron"
+            | "anvil"
+    ) {
+        return None;
+    }
+
+    if leaf == "spawn_egg" || leaf.ends_with("_spawn_egg") || leaf.starts_with("spawn_egg_") {
+        return Some(ItemCategory::SpawnEgg);
+    }
+    if leaf == "music_disc" || leaf.starts_with("music_disc_") || leaf.ends_with("_music_disc") {
+        return Some(ItemCategory::MusicDisc);
+    }
+    if leaf.starts_with("ingot_") {
+        return Some(ItemCategory::Ingot);
+    }
+    if leaf.starts_with("nugget_") {
+        return Some(ItemCategory::Nugget);
+    }
+    if leaf.starts_with("dust_") {
+        return Some(ItemCategory::Dust);
+    }
+    if leaf.starts_with("gem_") {
+        return Some(ItemCategory::Gem);
+    }
+
+    let category = match last {
+        // Armor
+        "helmet" | "helm" | "hood" | "crown" | "goggles" | "headgear" => ItemCategory::Helmet,
+        "chestplate" | "cuirass" | "tunic" | "chestpiece" | "breastplate" | "robe" | "cloak"
+        | "vest" => ItemCategory::Chestplate,
+        "leggings" | "greaves" | "pants" | "trousers" => ItemCategory::Leggings,
+        "boots" | "shoes" | "sandals" | "slippers" | "sabaton" | "sabatons" => ItemCategory::Boots,
+        // Weapons & tools
+        "sword" | "katana" | "rapier" | "claymore" | "scimitar" | "sabre" | "saber" | "dagger"
+        | "knife" | "cutlass" | "glaive" | "halberd" | "machete" => ItemCategory::Sword,
+        "pickaxe" | "paxel" | "mattock" => ItemCategory::Pickaxe,
+        "axe" | "hatchet" | "battleaxe" | "greataxe" | "lumberaxe" | "tomahawk" => {
+            ItemCategory::Axe
+        }
+        "shovel" | "spade" | "excavator" => ItemCategory::Shovel,
+        "hoe" | "scythe" | "sickle" => ItemCategory::Hoe,
+        "bow" | "longbow" | "shortbow" | "crossbow" => ItemCategory::Bow,
+        "shield" | "buckler" => ItemCategory::Shield,
+        // Consumables
+        "potion" | "elixir" | "tonic" | "flask" | "vial" | "brew" | "nectar" | "draught"
+        | "tea" | "coffee" | "juice" | "cider" | "smoothie" | "milkshake" | "soda" | "wine"
+        | "ale" | "mead" => ItemCategory::Potion,
+        "apple" | "bread" | "pie" | "cake" | "cookie" | "sandwich" | "burger" | "stew"
+        | "soup" | "salad" | "steak" | "roast" | "bacon" | "sausage" | "jerky" | "cheese"
+        | "berry" | "berries" | "fruit" | "donut" | "doughnut" | "muffin" | "cupcake"
+        | "pancake" | "waffle" | "noodles" | "pasta" | "pizza" | "taco" | "burrito" | "sushi"
+        | "dumpling" | "roll" | "bun" | "toast" | "omelette" | "tart" | "pudding" | "candy"
+        | "chocolate" | "ration" | "rations" | "meal" | "feast" | "slice" | "fillet" | "chop"
+        | "cutlet" | "skewer" | "kebab" | "curry" | "broth" | "porridge" => ItemCategory::Food,
+        // Books & materials
+        "book" | "tome" | "grimoire" | "codex" | "manual" | "guide" | "guidebook" | "journal"
+        | "almanac" | "lexicon" | "compendium" | "scroll" => ItemCategory::Book,
+        "ingot" => ItemCategory::Ingot,
+        "nugget" => ItemCategory::Nugget,
+        "gem" | "crystal" | "shard" => ItemCategory::Gem,
+        "dust" | "powder" | "flour" => ItemCategory::Dust,
+        _ => {
+            if leaf.starts_with("cooked_")
+                || leaf.starts_with("roasted_")
+                || leaf.starts_with("baked_")
+                || leaf.starts_with("fried_")
+                || leaf.starts_with("grilled_")
+                || leaf.starts_with("smoked_")
+            {
+                ItemCategory::Food
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(category)
 }
 
 /// Heuristic check for modded blocks that are typically non-solid / pass-through on the server
@@ -203,8 +539,8 @@ pub fn is_heuristic_non_solid_block(resource_id: &str) -> bool {
     if tokens.iter().any(|t| matches!(*t, "encased" | "potted")) {
         return false;
     }
-    if let Some(&last) = tokens.last() {
-        if matches!(
+    if let Some(&last) = tokens.last()
+        && matches!(
             last,
             "block"
                 | "blocks"
@@ -284,9 +620,9 @@ pub fn is_heuristic_non_solid_block(resource_id: &str) -> bool {
                 | "crafter"
                 | "cauldron"
                 | "anvil"
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
 
     if path.starts_with("wild_")
@@ -675,5 +1011,110 @@ mod tests {
             ..ModConfig::default()
         });
         assert_eq!(custom_entity.armor_stand_client_flags("mod_x:magic_projectile"), None);
+    }
+
+    #[test]
+    fn classifies_generic_item_categories_and_exclusions() {
+        let policy = FallbackPolicy::from_config(&ModConfig::default());
+
+        for (id, expected) in [
+            ("mod_a:mythril_helmet", DEFAULT_HELMET_PLACEHOLDER_ITEM_ID),
+            ("mod_a:scout_headgear", DEFAULT_HELMET_PLACEHOLDER_ITEM_ID),
+            ("mod_a:mythril_chestplate", DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID),
+            ("mod_a:steel_cuirass", DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID),
+            ("mod_a:mythril_leggings", DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID),
+            ("mod_a:iron_greaves", DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID),
+            ("mod_a:mythril_boots", DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID),
+            ("mod_a:leather_shoes", DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID),
+            ("mod_a:ruby_sword", DEFAULT_SWORD_PLACEHOLDER_ITEM_ID),
+            ("mod_a:shadow_katana", DEFAULT_SWORD_PLACEHOLDER_ITEM_ID),
+            ("mod_a:cobalt_pickaxe", DEFAULT_PICKAXE_PLACEHOLDER_ITEM_ID),
+            ("mod_a:bronze_axe", DEFAULT_AXE_PLACEHOLDER_ITEM_ID),
+            ("mod_a:bronze_shovel", DEFAULT_SHOVEL_PLACEHOLDER_ITEM_ID),
+            ("mod_a:bronze_hoe", DEFAULT_HOE_PLACEHOLDER_ITEM_ID),
+            ("mod_a:elven_longbow", DEFAULT_BOW_PLACEHOLDER_ITEM_ID),
+            ("mod_a:oak_buckler", DEFAULT_SHIELD_PLACEHOLDER_ITEM_ID),
+            ("mod_a:berry_pie", DEFAULT_FOOD_PLACEHOLDER_ITEM_ID),
+            ("mod_a:cooked_venison", DEFAULT_FOOD_PLACEHOLDER_ITEM_ID),
+            ("mod_a:healing_elixir", DEFAULT_POTION_PLACEHOLDER_ITEM_ID),
+            ("mod_a:field_guidebook", DEFAULT_BOOK_PLACEHOLDER_ITEM_ID),
+            ("mod_a:music_disc_sunset", DEFAULT_MUSIC_DISC_PLACEHOLDER_ITEM_ID),
+            ("mod_a:forest_spirit_spawn_egg", DEFAULT_SPAWN_EGG_PLACEHOLDER_ITEM_ID),
+            ("mekanism:ingot_osmium", DEFAULT_INGOT_PLACEHOLDER_ITEM_ID),
+            ("mod_a:osmium_ingot", DEFAULT_INGOT_PLACEHOLDER_ITEM_ID),
+            ("mod_a:nugget_tin", DEFAULT_NUGGET_PLACEHOLDER_ITEM_ID),
+            ("mod_a:tin_nugget", DEFAULT_NUGGET_PLACEHOLDER_ITEM_ID),
+            ("mod_a:gem_sapphire", DEFAULT_GEM_PLACEHOLDER_ITEM_ID),
+            ("mod_a:ruby_crystal", DEFAULT_GEM_PLACEHOLDER_ITEM_ID),
+            ("mod_a:dust_sulfur", DEFAULT_DUST_PLACEHOLDER_ITEM_ID),
+            ("mod_a:wheat_flour", DEFAULT_DUST_PLACEHOLDER_ITEM_ID),
+            ("mod_a:armor/mythril_helmet", DEFAULT_HELMET_PLACEHOLDER_ITEM_ID),
+        ] {
+            assert_eq!(policy.map_item(id), expected, "unexpected mapping for {id}");
+        }
+
+        for excluded in [
+            "mod:apple_crate",
+            "mod:apple_sapling",
+            "mod:iron_sword_blade",
+            "mod:ruby_helmet_trim",
+            "mod:osmium_ore",
+            "mod:osmium_block",
+            "mod:ingot_cast",
+            "mod:cooked_beef_crate",
+            "mod:potted_berry_bush",
+            "unknown:item_2005",
+            "mod:mystery_cube",
+        ] {
+            assert_eq!(
+                policy.map_item(excluded),
+                DEFAULT_PLACEHOLDER_ITEM_ID,
+                "expected generic placeholder for {excluded}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_override_and_category_precedence() {
+        let mut cfg = ModConfig {
+            placeholder_item_id: Some(777),
+            item_placeholder_overrides: vec![
+                ("mymod:iron_*_wand".to_owned(), 1_450),
+                ("mymod:*_helmet".to_owned(), 1_092),
+                ("mymod:*".to_owned(), 1_060),
+            ],
+            ..ModConfig::default()
+        };
+        cfg.item_category_placeholders
+            .insert("helmet".to_owned(), 1_080);
+        cfg.item_category_placeholders
+            .insert("sword".to_owned(), 1_050);
+
+        let policy = FallbackPolicy::from_config(&cfg);
+        assert_eq!(policy.map_item("mymod:iron_fire_wand"), 1_450);
+        assert_eq!(policy.map_item("mymod:mythril_helmet"), 1_092);
+        assert_eq!(policy.map_item("mymod:other_item"), 1_060);
+        assert_eq!(policy.map_item("other:mythril_helmet"), 1_080);
+        assert_eq!(policy.map_item("other:ruby_sword"), 1_050);
+        assert_eq!(policy.map_item("other:copper_boots"), DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID);
+        assert_eq!(policy.map_item("other:mystery_cube"), 777);
+
+        let disabled_cfg = ModConfig {
+            placeholder_item_id: Some(777),
+            category_item_placeholders: Some(false),
+            item_placeholder_overrides: vec![("mymod:*_helmet".to_owned(), 1_092)],
+            ..ModConfig::default()
+        };
+        let disabled = FallbackPolicy::from_config(&disabled_cfg);
+        assert_eq!(disabled.map_item("mymod:mythril_helmet"), 1_092);
+        assert_eq!(disabled.map_item("other:mythril_helmet"), 777);
+        assert_eq!(disabled.map_item("other:ruby_sword"), 777);
+
+        // Mid-string wildcard matching with namespace + path isolation.
+        assert!(matches_resource_pattern("mymod:iron_fire_wand", "mymod:iron_*_wand"));
+        assert!(!matches_resource_pattern("othermod:iron_fire_wand", "mymod:iron_*_wand"));
+        assert!(matches_resource_pattern("mymod:alpha_beta_gamma", "*_beta_*"));
+        assert!(!matches_resource_pattern("mymod:alpha_delta_gamma", "*_beta_*"));
+        assert!(!matches_resource_pattern("bare_name", "mymod:*"));
     }
 }

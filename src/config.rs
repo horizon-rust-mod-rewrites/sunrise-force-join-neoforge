@@ -3,6 +3,7 @@
 //! Allows players to auto-proxy specific NeoForge servers without typing the `nf://`
 //! prefix, and to customize the fallback placeholder block, item, and entity IDs.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -28,6 +29,12 @@ pub struct ModConfig {
     pub solid_block_patterns: Vec<String>,
     /// Optional override for the Sunrise 26.3 item ID used to render unknown modded items.
     pub placeholder_item_id: Option<i32>,
+    /// Enable or disable built-in generic item category placeholders (defaults to `true`).
+    pub category_item_placeholders: Option<bool>,
+    /// Per-category Sunrise 26.3 item ID overrides parsed from `[item_category_placeholders]`.
+    pub item_category_placeholders: BTreeMap<String, i32>,
+    /// Ordered `(pattern, item_id)` overrides parsed from `[item_placeholder_overrides]`.
+    pub item_placeholder_overrides: Vec<(String, i32)>,
     /// Optional override for the Sunrise 26.3 entity type ID used for unknown modded entities.
     pub placeholder_entity_type_id: Option<i32>,
     /// Override for setting `ArmorStand` `Marker` (`0x10`) on fallback armor-stand entities.
@@ -49,6 +56,14 @@ enum ActiveArray {
     NonClickableEntityPatterns,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Root,
+    ItemCategoryPlaceholders,
+    ItemPlaceholderOverrides,
+    Unknown,
+}
+
 impl ModConfig {
     /// Load configuration from the first existing config file path, or return defaults.
     pub fn load() -> Self {
@@ -64,6 +79,7 @@ impl ModConfig {
     pub fn parse_toml(input: &str) -> Self {
         let mut cfg = Self::default();
         let mut active_array: Option<ActiveArray> = None;
+        let mut section = Section::Root;
         for raw_line in input.lines() {
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
@@ -84,65 +100,105 @@ impl ModConfig {
                 }
                 continue;
             }
-            if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
+            if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+                let name = line[1..line.len() - 1].trim();
+                section = match name {
+                    "item_category_placeholders" => Section::ItemCategoryPlaceholders,
+                    "item_placeholder_overrides" => Section::ItemPlaceholderOverrides,
+                    _ => Section::Unknown,
+                };
+                continue;
+            }
+            if let Some((key, value)) = split_key_value(line) {
                 let value = value.trim();
-                match key {
-                    "servers" => {
-                        extract_quoted_strings(value, &mut cfg.servers);
-                        if value.contains('[') && !value.contains(']') {
-                            active_array = Some(ActiveArray::Servers);
+                match section {
+                    Section::Root => match key.as_str() {
+                        "servers" => {
+                            extract_quoted_strings(value, &mut cfg.servers);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::Servers);
+                            }
+                        }
+                        "non_solid_block_patterns" => {
+                            extract_quoted_strings(value, &mut cfg.non_solid_block_patterns);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::NonSolidBlockPatterns);
+                            }
+                        }
+                        "solid_block_patterns" => {
+                            extract_quoted_strings(value, &mut cfg.solid_block_patterns);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::SolidBlockPatterns);
+                            }
+                        }
+                        "non_clickable_entity_patterns" => {
+                            extract_quoted_strings(value, &mut cfg.non_clickable_entity_patterns);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::NonClickableEntityPatterns);
+                            }
+                        }
+                        "placeholder_block_state_id" => {
+                            if let Some(v) = parse_u32(value) {
+                                cfg.placeholder_block_state_id = Some(v);
+                            }
+                        }
+                        "placeholder_non_solid_block_state_id" => {
+                            if let Some(v) = parse_u32(value) {
+                                cfg.placeholder_non_solid_block_state_id = Some(v);
+                            }
+                        }
+                        "placeholder_item_id" => {
+                            if let Some(v) = parse_i32(value) {
+                                cfg.placeholder_item_id = Some(v);
+                            }
+                        }
+                        "category_item_placeholders" => {
+                            if let Some(v) = parse_bool(value) {
+                                cfg.category_item_placeholders = Some(v);
+                            }
+                        }
+                        "placeholder_entity_type_id" => {
+                            if let Some(v) = parse_i32(value) {
+                                cfg.placeholder_entity_type_id = Some(v);
+                            }
+                        }
+                        "placeholder_entity_marker" => {
+                            if let Some(v) = parse_bool(value) {
+                                cfg.placeholder_entity_marker = Some(v);
+                            }
+                        }
+                        "placeholder_entity_small" => {
+                            if let Some(v) = parse_bool(value) {
+                                cfg.placeholder_entity_small = Some(v);
+                            }
+                        }
+                        _ => {}
+                    },
+                    Section::ItemCategoryPlaceholders => {
+                        let normalized = key.trim().to_ascii_lowercase();
+                        if !normalized.is_empty()
+                            && let Some(v) = parse_non_negative_i32(value)
+                        {
+                            cfg.item_category_placeholders.insert(normalized, v);
                         }
                     }
-                    "non_solid_block_patterns" => {
-                        extract_quoted_strings(value, &mut cfg.non_solid_block_patterns);
-                        if value.contains('[') && !value.contains(']') {
-                            active_array = Some(ActiveArray::NonSolidBlockPatterns);
+                    Section::ItemPlaceholderOverrides => {
+                        let pattern = key.trim();
+                        if !pattern.is_empty()
+                            && let Some(v) = parse_non_negative_i32(value)
+                        {
+                            if let Some((_, existing)) = cfg
+                                .item_placeholder_overrides
+                                .iter_mut()
+                                .find(|(p, _)| p.eq_ignore_ascii_case(pattern))
+                            {
+                                *existing = v;
+                            } else {
+                                cfg.item_placeholder_overrides.push((pattern.to_owned(), v));
+                            }
                         }
                     }
-                    "solid_block_patterns" => {
-                        extract_quoted_strings(value, &mut cfg.solid_block_patterns);
-                        if value.contains('[') && !value.contains(']') {
-                            active_array = Some(ActiveArray::SolidBlockPatterns);
-                        }
-                    }
-                    "non_clickable_entity_patterns" => {
-                        extract_quoted_strings(value, &mut cfg.non_clickable_entity_patterns);
-                        if value.contains('[') && !value.contains(']') {
-                            active_array = Some(ActiveArray::NonClickableEntityPatterns);
-                        }
-                    }
-                    "placeholder_block_state_id" => {
-                        if let Some(v) = parse_u32(value) {
-                            cfg.placeholder_block_state_id = Some(v);
-                        }
-                    }
-                    "placeholder_non_solid_block_state_id" => {
-                        if let Some(v) = parse_u32(value) {
-                            cfg.placeholder_non_solid_block_state_id = Some(v);
-                        }
-                    }
-                    "placeholder_item_id" => {
-                        if let Some(v) = parse_i32(value) {
-                            cfg.placeholder_item_id = Some(v);
-                        }
-                    }
-                    "placeholder_entity_type_id" => {
-                        if let Some(v) = parse_i32(value) {
-                            cfg.placeholder_entity_type_id = Some(v);
-                        }
-                    }
-                    "placeholder_entity_marker" => {
-                        if let Some(v) = parse_bool(value) {
-                            cfg.placeholder_entity_marker = Some(v);
-                        }
-                    }
-                    "placeholder_entity_small" => {
-                        if let Some(v) = parse_bool(value) {
-                            cfg.placeholder_entity_small = Some(v);
-                        }
-                    }
-                    _ => {}
+                    Section::Unknown => {}
                 }
             }
         }
@@ -160,10 +216,10 @@ impl ModConfig {
         let target = normalize_host_port(trimmed)?;
         for entry in &self.servers {
             let candidate = strip_nf_prefix(entry.trim()).unwrap_or(entry.trim());
-            if let Some(configured) = normalize_host_port(candidate) {
-                if configured.eq_ignore_ascii_case(&target) {
-                    return Some(target);
-                }
+            if let Some(configured) = normalize_host_port(candidate)
+                && configured.eq_ignore_ascii_case(&target)
+            {
+                return Some(target);
             }
         }
         None
@@ -217,27 +273,45 @@ pub fn normalize_host_port(raw: &str) -> Option<String> {
         return Some(format!("[{host}]:{port}"));
     }
 
-    if let Some((host, port_str)) = cleaned.rsplit_once(':') {
-        if !host.is_empty() && !host.contains(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
-                return Some(format!("{host}:{port}"));
-            }
-        }
+    if let Some((host, port_str)) = cleaned.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Some(format!("{host}:{port}"));
     }
 
     Some(format!("{cleaned}:{DEFAULT_MC_PORT}"))
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_quote = false;
+    let mut quote: Option<char> = None;
     for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_quote = !in_quote;
-        } else if ch == '#' && !in_quote {
-            return &line[..idx];
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '#' => return &line[..idx],
+            None => {}
         }
     }
     line
+}
+
+fn split_key_value(line: &str) -> Option<(String, &str)> {
+    let trimmed = line.trim_start();
+    if let Some(first) = trimmed.chars().next()
+        && (first == '"' || first == '\'')
+    {
+        let rest = &trimmed[first.len_utf8()..];
+        let end = rest.find(first)?;
+        let key = rest[..end].to_owned();
+        let after_quote = rest[end + first.len_utf8()..].trim_start();
+        let value = after_quote.strip_prefix('=')?;
+        return Some((key, value));
+    }
+    let (key, value) = trimmed.split_once('=')?;
+    Some((key.trim().to_owned(), value))
 }
 
 fn extract_quoted_strings(segment: &str, out: &mut Vec<String>) {
@@ -245,7 +319,7 @@ fn extract_quoted_strings(segment: &str, out: &mut Vec<String>) {
     while let Some(c) = chars.next() {
         if c == '"' {
             let mut buf = String::new();
-            while let Some(ch) = chars.next() {
+            for ch in chars.by_ref() {
                 if ch == '"' {
                     break;
                 }
@@ -266,6 +340,10 @@ fn parse_u32(value: &str) -> Option<u32> {
 fn parse_i32(value: &str) -> Option<i32> {
     let cleaned: String = value.chars().filter(|&c| c != '_').collect();
     cleaned.parse::<i32>().ok()
+}
+
+fn parse_non_negative_i32(value: &str) -> Option<i32> {
+    parse_i32(value).filter(|&v| v >= 0)
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -376,5 +454,97 @@ mod tests {
         assert_eq!(cfg.placeholder_non_solid_block_state_id, None);
         assert_eq!(cfg.placeholder_entity_marker, None);
         assert_eq!(cfg.placeholder_entity_small, None);
+    }
+
+    #[test]
+    fn parses_item_category_and_override_sections() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            category_item_placeholders = false
+
+            [item_category_placeholders]
+            helmet = 1_080 # minecraft:iron_helmet
+            SWORD = 1050
+            invalid = -5
+            bad = nope
+
+            [item_placeholder_overrides]
+            "mymod:*_wand" = 1_060
+            'mymod:special_item' = 1012 # inline comment
+            bare_pattern = 1007
+            "MYMOD:*_wand" = 1061
+            "negative:item" = -1
+            "hash#key" = 1018 # trailing comment
+
+            [unknown_future_section]
+            category_item_placeholders = true
+            helmet = 999
+            "#,
+        );
+        assert_eq!(cfg.category_item_placeholders, Some(false));
+        assert_eq!(cfg.item_category_placeholders.len(), 2);
+        assert_eq!(cfg.item_category_placeholders.get("helmet"), Some(&1_080));
+        assert_eq!(cfg.item_category_placeholders.get("sword"), Some(&1_050));
+        assert_eq!(
+            cfg.item_placeholder_overrides,
+            vec![
+                ("mymod:*_wand".to_owned(), 1_061),
+                ("mymod:special_item".to_owned(), 1_012),
+                ("bare_pattern".to_owned(), 1_007),
+                ("hash#key".to_owned(), 1_018),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_category_item_placeholders_true() {
+        let cfg = ModConfig::parse_toml("category_item_placeholders = TRUE\n");
+        assert_eq!(cfg.category_item_placeholders, Some(true));
+    }
+
+    #[test]
+    fn parses_full_readme_layout_with_tables_at_bottom() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            servers = ["play.example.org:25565"]
+            placeholder_block_state_id = 17013
+            placeholder_non_solid_block_state_id = 16832
+            placeholder_item_id = 691
+            placeholder_entity_type_id = 5
+            category_item_placeholders = true
+            non_solid_block_patterns = ["mymod:thin_*"]
+            solid_block_patterns = ["mymod:torch_block"]
+            placeholder_entity_marker = true
+            placeholder_entity_small = false
+            non_clickable_entity_patterns = ["mymod:ghost_*"]
+
+            [item_category_placeholders]
+            helmet = 1068
+            sword = 1045
+
+            [item_placeholder_overrides]
+            "mymod:*_wand" = 1060
+            "#,
+        );
+        assert_eq!(cfg.servers, vec!["play.example.org:25565".to_owned()]);
+        assert_eq!(cfg.placeholder_block_state_id, Some(17013));
+        assert_eq!(cfg.placeholder_non_solid_block_state_id, Some(16832));
+        assert_eq!(cfg.placeholder_item_id, Some(691));
+        assert_eq!(cfg.placeholder_entity_type_id, Some(5));
+        assert_eq!(cfg.category_item_placeholders, Some(true));
+        assert_eq!(cfg.non_solid_block_patterns, vec!["mymod:thin_*".to_owned()]);
+        assert_eq!(cfg.solid_block_patterns, vec!["mymod:torch_block".to_owned()]);
+        assert_eq!(cfg.placeholder_entity_marker, Some(true));
+        assert_eq!(cfg.placeholder_entity_small, Some(false));
+        assert_eq!(
+            cfg.non_clickable_entity_patterns,
+            vec!["mymod:ghost_*".to_owned()]
+        );
+        assert_eq!(cfg.item_category_placeholders.get("helmet"), Some(&1068));
+        assert_eq!(cfg.item_category_placeholders.get("sword"), Some(&1045));
+        assert_eq!(
+            cfg.item_placeholder_overrides,
+            vec![("mymod:*_wand".to_owned(), 1060)]
+        );
     }
 }

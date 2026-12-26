@@ -21,8 +21,9 @@ use sunrise_neoforge_bridge::api::{self, ChannelFlow, ChannelProbeContext, Chann
 
 use crate::config::ModConfig;
 use crate::entity_data::{
-    FallbackEntityTracker, S2C_767_ADD_ENTITY, S2C_767_LOGIN, S2C_767_REMOVE_ENTITIES,
-    S2C_767_RESPAWN, S2C_767_SET_ENTITY_DATA, S2C_767_START_CONFIGURATION, S2C_767_UPDATE_TAGS,
+    FallbackEntityTracker, S2C_767_ADD_ENTITY, S2C_767_BUNDLE_DELIMITER, S2C_767_CUSTOM_PAYLOAD,
+    S2C_767_LOGIN, S2C_767_REMOVE_ENTITIES, S2C_767_RESPAWN, S2C_767_SET_ENTITY_DATA,
+    S2C_767_START_CONFIGURATION, S2C_767_UPDATE_TAGS,
 };
 use crate::fallback::FallbackPolicy;
 use crate::probe::{LearnedChannel, LearnedFlow};
@@ -125,14 +126,33 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
         });
 
         let login_tracker = Arc::clone(&entity_tracker);
-        api::register_clientbound_play_filter(S2C_767_LOGIN, move |session, _payload| {
-            login_tracker.clear_session(session);
+        api::register_clientbound_play_filter(S2C_767_LOGIN, move |session, payload| {
+            login_tracker.on_login(session, payload);
             None
         });
 
         let respawn_tracker = Arc::clone(&entity_tracker);
         api::register_clientbound_play_filter(S2C_767_RESPAWN, move |session, _payload| {
-            respawn_tracker.clear_session(session);
+            respawn_tracker.on_respawn(session);
+            None
+        });
+
+        let reconfig_tracker = Arc::clone(&entity_tracker);
+        api::register_clientbound_play_filter(
+            S2C_767_START_CONFIGURATION,
+            move |session, _payload| {
+                reconfig_tracker.clear_session(session);
+                None
+            },
+        );
+
+        api::register_clientbound_play_filter(S2C_767_BUNDLE_DELIMITER, |_session, _payload| {
+            FallbackEntityTracker::clear_pending();
+            None
+        });
+
+        api::register_clientbound_play_filter(S2C_767_CUSTOM_PAYLOAD, |_session, _payload| {
+            FallbackEntityTracker::clear_pending();
             None
         });
 
@@ -140,14 +160,6 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
             FallbackEntityTracker::clear_pending();
             None
         });
-
-        api::register_clientbound_play_filter(
-            S2C_767_START_CONFIGURATION,
-            |_session, _payload| {
-                FallbackEntityTracker::clear_pending();
-                None
-            },
-        );
 
         // 4. Optional config-driven server matching without typing `nf://`.
         if !cfg.servers.is_empty() {

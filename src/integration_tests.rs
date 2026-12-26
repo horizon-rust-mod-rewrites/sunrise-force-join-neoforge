@@ -12,8 +12,11 @@ use sunrise_neoforge_bridge::api;
 use crate::config::ModConfig;
 use crate::fallback::{
     ARMOR_STAND_FLAG_MARKER, ARMOR_STAND_FLAG_NO_BASE_PLATE, ARMOR_STAND_FLAG_SMALL,
-    DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID, DEFAULT_PLACEHOLDER_BLOCK_STATE_ID,
-    DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID, DEFAULT_PLACEHOLDER_ITEM_ID,
+    DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID, DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID,
+    DEFAULT_HELMET_PLACEHOLDER_ITEM_ID, DEFAULT_INGOT_PLACEHOLDER_ITEM_ID,
+    DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID, DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID,
+    DEFAULT_PLACEHOLDER_BLOCK_STATE_ID, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+    DEFAULT_PLACEHOLDER_ITEM_ID, DEFAULT_SWORD_PLACEHOLDER_ITEM_ID,
 };
 
 static ADDONS_REGISTERED: Once = Once::new();
@@ -324,6 +327,18 @@ fn encode_remove_entities(ids: &[i32]) -> Vec<u8> {
     p
 }
 
+fn decode_remove_entities_777(payload: &[u8]) -> Vec<i32> {
+    let mut r = Reader::new(payload);
+    let count = r.varint();
+    assert!(count >= 0);
+    let mut ids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        ids.push(r.varint());
+    }
+    assert_eq!(r.remaining(), 0);
+    ids
+}
+
 fn decode_block_update_777(payload: &[u8]) -> (i64, i32) {
     let mut r = Reader::new(payload);
     let pos = r.i64();
@@ -465,6 +480,12 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
                 &[
                     (2_000, "create:wrench"),
                     (2_001, "mekanism:ingot_osmium"),
+                    (2_002, "mod_a:mythril_helmet"),
+                    (2_003, "mod_a:mythril_chestplate"),
+                    (2_004, "mod_a:mythril_leggings"),
+                    (2_005, "mod_a:mythril_boots"),
+                    (2_006, "mod_a:ruby_sword"),
+                    (2_007, "mod_a:mystery_cube"),
                 ],
             ),
         )
@@ -508,19 +529,24 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
             .unwrap();
         }
 
-        // 6. Item slots (TODO #3)
-        write_frame(
-            &mut sock,
-            S2C_767_CONTAINER_SET_SLOT,
-            &encode_set_slot(0, 1, 0, 2_000),
-        )
-        .unwrap();
-        write_frame(
-            &mut sock,
-            S2C_767_CONTAINER_SET_SLOT,
-            &encode_set_slot(0, 1, 1, 2_001),
-        )
-        .unwrap();
+        // 6. Item slots (addon precedence + category placeholders + generic fallback)
+        for (slot, item_id) in [
+            (0i16, 2_000i32),
+            (1, 2_001),
+            (2, 2_002),
+            (3, 2_003),
+            (4, 2_004),
+            (5, 2_005),
+            (6, 2_006),
+            (7, 2_007),
+        ] {
+            write_frame(
+                &mut sock,
+                S2C_767_CONTAINER_SET_SLOT,
+                &encode_set_slot(0, 1, slot, item_id),
+            )
+            .unwrap();
+        }
 
         // 7. Entity 500: addon create:contraption (untouched metadata)
         write_frame(&mut sock, S2C_767_ADD_ENTITY, &encode_add_entity(500, 200)).unwrap();
@@ -589,6 +615,32 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         meta_501_zombie.extend_from_slice(&20.0f32.to_be_bytes());
         meta_501_zombie.push(0xFF);
         write_frame(&mut sock, S2C_767_SET_ENTITY_DATA, &meta_501_zombie).unwrap();
+
+        // 12. Entity 504: fallback projectile receiving NO SET_ENTITY_DATA, followed by vanilla
+        // zombie 505 and REMOVE_ENTITIES([504]). (Synthetic ArmorStand flags on ADD_ENTITY without
+        // SET_ENTITY_DATA remain tracked under sunrise-neoforge-bridge#37.)
+        write_frame(&mut sock, S2C_767_ADD_ENTITY, &encode_add_entity(504, 201)).unwrap();
+        write_frame(
+            &mut sock,
+            S2C_767_ADD_ENTITY,
+            &encode_add_entity(505, VANILLA_767_ZOMBIE_ENTITY),
+        )
+        .unwrap();
+        let mut meta_505 = Vec::new();
+        push_varint(&mut meta_505, 505);
+        meta_505.extend_from_slice(&[9, 3]);
+        meta_505.extend_from_slice(&18.0f32.to_be_bytes());
+        meta_505.extend_from_slice(&[16, 8, 1]);
+        meta_505.push(0xFF);
+        write_frame(&mut sock, S2C_767_SET_ENTITY_DATA, &meta_505).unwrap();
+        write_frame(&mut sock, S2C_767_REMOVE_ENTITIES, &encode_remove_entities(&[504])).unwrap();
+        let mut meta_505_after = Vec::new();
+        push_varint(&mut meta_505_after, 505);
+        meta_505_after.extend_from_slice(&[9, 3]);
+        meta_505_after.extend_from_slice(&16.0f32.to_be_bytes());
+        meta_505_after.extend_from_slice(&[16, 8, 0]);
+        meta_505_after.push(0xFF);
+        write_frame(&mut sock, S2C_767_SET_ENTITY_DATA, &meta_505_after).unwrap();
 
         // Keep socket alive until client reads all packets and sends keep-alive ack (0x18 in 777).
         let _ = read_frame(&mut sock);
@@ -681,13 +733,26 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     }
 
     // 6. Assert Item Slots
-    let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_CONTAINER_SET_SLOT);
-    assert_eq!(decode_set_slot_777(&p), ADDON_WRENCH_ITEM_ID);
-
-    let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_CONTAINER_SET_SLOT);
-    assert_eq!(decode_set_slot_777(&p), DEFAULT_PLACEHOLDER_ITEM_ID);
+    for (expected_item, label) in [
+        (ADDON_WRENCH_ITEM_ID, "create:wrench"),
+        (DEFAULT_INGOT_PLACEHOLDER_ITEM_ID, "mekanism:ingot_osmium"),
+        (DEFAULT_HELMET_PLACEHOLDER_ITEM_ID, "mod_a:mythril_helmet"),
+        (
+            DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID,
+            "mod_a:mythril_chestplate",
+        ),
+        (
+            DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID,
+            "mod_a:mythril_leggings",
+        ),
+        (DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID, "mod_a:mythril_boots"),
+        (DEFAULT_SWORD_PLACEHOLDER_ITEM_ID, "mod_a:ruby_sword"),
+        (DEFAULT_PLACEHOLDER_ITEM_ID, "mod_a:mystery_cube"),
+    ] {
+        let (id, p) = read_frame(&mut client).unwrap();
+        assert_eq!(id, S2C_777_CONTAINER_SET_SLOT, "packet mismatch for {label}");
+        assert_eq!(decode_set_slot_777(&p), expected_item, "item mismatch for {label}");
+    }
 
     // 7. Assert Entity 500 (addon create:contraption)
     let (id, p) = read_frame(&mut client).unwrap();
@@ -772,8 +837,9 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     );
 
     // 11. Assert Entity 501 removed and respawned as vanilla zombie
-    let (id, _rem) = read_frame(&mut client).unwrap();
+    let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_777_REMOVE_ENTITIES);
+    assert_eq!(decode_remove_entities_777(&p), vec![501]);
 
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_777_ADD_ENTITY);
@@ -784,6 +850,48 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     assert_eq!(
         decode_set_entity_data_777(&p),
         (501, vec![(9, 3, MetaValue::Float(20.0))])
+    );
+
+    // 12. Assert Entity 504 (fallback with no SET_ENTITY_DATA) does not affect zombie 505
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_777_ADD_ENTITY);
+    assert_eq!(
+        decode_add_entity_777(&p),
+        (504, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
+    );
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_777_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (505, VANILLA_777_ZOMBIE_ENTITY));
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(
+        decode_set_entity_data_777(&p),
+        (
+            505,
+            vec![
+                (9, 3, MetaValue::Float(18.0)),
+                (16, 8, MetaValue::Bool(true))
+            ]
+        )
+    );
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_777_REMOVE_ENTITIES);
+    assert_eq!(decode_remove_entities_777(&p), vec![504]);
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(
+        decode_set_entity_data_777(&p),
+        (
+            505,
+            vec![
+                (9, 3, MetaValue::Float(16.0)),
+                (16, 8, MetaValue::Bool(false))
+            ]
+        )
     );
 
     // Signal server to exit cleanly.

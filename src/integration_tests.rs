@@ -1,13 +1,11 @@
-//! End-to-end integration tests exercising `sunrise-force-join-neoforge` through the real
-//! `sunrise_neoforge_bridge` TCP proxy (`777` client <-> `767` NeoForge server).
+//! End-to-end integration tests exercising `force-join-neoforge` through the real
+//! bridge TCP proxy (`777`/`779` client <-> `767` NeoForge server).
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Once;
 use std::thread;
 use std::time::Duration;
-
-use sunrise_neoforge_bridge::api;
 
 use crate::config::ModConfig;
 use crate::fallback::{
@@ -18,17 +16,21 @@ use crate::fallback::{
     DEFAULT_PLACEHOLDER_BLOCK_STATE_ID, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
     DEFAULT_PLACEHOLDER_ITEM_ID, DEFAULT_SWORD_PLACEHOLDER_ITEM_ID,
 };
+use crate::target::{TARGET, bridge};
+use bridge::api::{self, EntityMetadataAction, EntityMetadataEntry777};
 
 static ADDONS_REGISTERED: Once = Once::new();
 
+const CLIENT_PROTOCOL: i32 = TARGET.protocol_version();
+
 const ADDON_COGWHEEL_STATE_ID: u32 = 500;
 const ADDON_WRENCH_ITEM_ID: i32 = 321;
-const ADDON_CONTRAPTION_ENTITY_ID: i32 = 86;
+const ADDON_CONTRAPTION_ENTITY_ID: i32 = api::entity_placeholders::MINECART;
 
 const VANILLA_767_DANDELION_STATE: u32 = 2_075;
-const VANILLA_777_DANDELION_STATE: u32 = 3_813;
+const VANILLA_TARGET_DANDELION_STATE: u32 = 3_813;
 const VANILLA_767_ZOMBIE_ENTITY: i32 = 124;
-const VANILLA_777_ZOMBIE_ENTITY: i32 = 154;
+const VANILLA_TARGET_ZOMBIE_ENTITY: i32 = if TARGET.is_horizon_779() { 156 } else { 154 };
 
 const S2C_767_ADD_ENTITY: i32 = 0x01;
 const S2C_767_BLOCK_UPDATE: i32 = 0x09;
@@ -38,18 +40,23 @@ const S2C_767_REMOVE_ENTITIES: i32 = 0x42;
 const S2C_767_SET_ENTITY_DATA: i32 = 0x58;
 const S2C_767_UPDATE_TAGS: i32 = 0x78;
 
-const S2C_777_ADD_ENTITY: i32 = 1;
-const S2C_777_BLOCK_UPDATE: i32 = 8;
-const S2C_777_CONTAINER_SET_SLOT: i32 = 20;
-const S2C_777_LOGIN: i32 = 50;
-const S2C_777_REMOVE_ENTITIES: i32 = 78;
-const S2C_777_SET_ENTITY_DATA: i32 = 101;
-const S2C_777_UPDATE_TAGS: i32 = 137;
+const S2C_TARGET_ADD_ENTITY: i32 = 1;
+const S2C_TARGET_BLOCK_UPDATE: i32 = if TARGET.is_horizon_779() { 9 } else { 8 };
+const S2C_TARGET_CONTAINER_SET_SLOT: i32 = if TARGET.is_horizon_779() { 21 } else { 20 };
+const S2C_TARGET_LOGIN: i32 = if TARGET.is_horizon_779() { 51 } else { 50 };
+const S2C_TARGET_REMOVE_ENTITIES: i32 = if TARGET.is_horizon_779() { 79 } else { 78 };
+const S2C_TARGET_SET_ENTITY_DATA: i32 = if TARGET.is_horizon_779() { 102 } else { 101 };
+const S2C_TARGET_UPDATE_TAGS: i32 = if TARGET.is_horizon_779() { 138 } else { 137 };
 
 fn register_fallback_then_addon_mappers() {
     ADDONS_REGISTERED.call_once(|| {
         // Register fallback mappers FIRST to verify registration-order independence.
         crate::register_bridge_hooks_with_config(&ModConfig::default());
+
+        // Provide 1-state counters so the bridge reconstructs test block states 26_684..=26_689.
+        for ns in ["create", "farmersdelight", "pipez", "mekanism"] {
+            api::register_block_state_counter(ns, |_| Some(1));
+        }
 
         // Then register namespace-specific addon mappers for `"create"`.
         api::register_block_mapper("create", |id| {
@@ -60,6 +67,20 @@ fn register_fallback_then_addon_mappers() {
         });
         api::register_entity_mapper("create", |id| {
             (id == "create:contraption").then_some(ADDON_CONTRAPTION_ENTITY_ID)
+        });
+        api::register_entity_metadata_translator("create", |ctx| {
+            if ctx.entity_resource_id == Some("create:contraption")
+                && ctx.index_767 == 12
+                && ctx.serializer_id_767 == 1
+            {
+                EntityMetadataAction::Replace(vec![EntityMetadataEntry777::new(
+                    12,
+                    1,
+                    ctx.raw_value_767.to_vec(),
+                )])
+            } else {
+                EntityMetadataAction::Default
+            }
         });
     });
 }
@@ -354,11 +375,9 @@ fn decode_set_slot_777(payload: &[u8]) -> i32 {
     let _slot = r.i16();
     let count = r.varint();
     assert_eq!(count, 1);
-    let item_id = r.varint();
-    assert_eq!(r.varint(), 0);
-    assert_eq!(r.varint(), 0);
-    assert_eq!(r.remaining(), 0);
-    item_id
+    // Trailing component counts/payload belong to the bridge (it may attach
+    // placeholder components); only the mapped item id matters here.
+    r.varint()
 }
 
 fn decode_add_entity_777(payload: &[u8]) -> (i32, i32) {
@@ -647,15 +666,15 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     });
 
     let nf_addr = format!("nf://127.0.0.1:{server_port}");
-    let proxy_addr = sunrise_neoforge_bridge::rewrite_join_address(&nf_addr);
+    let proxy_addr = bridge::rewrite_join_address(&nf_addr);
     assert!(proxy_addr.starts_with("127.0.0.1:"));
 
     let mut client = TcpStream::connect(proxy_addr).unwrap();
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
-    // 1. Handshake (777)
+    // 1. Handshake (777 on Sunrise / 779 on Horizon)
     let mut hs = Vec::new();
-    push_varint(&mut hs, 777);
+    push_varint(&mut hs, CLIENT_PROTOCOL);
     push_string(&mut hs, "127.0.0.1");
     hs.extend_from_slice(&25565u16.to_be_bytes());
     push_varint(&mut hs, 2);
@@ -674,14 +693,22 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     assert_eq!(r.string(), "IntegrationTest");
     assert_eq!(r.varint(), 0);
     assert_eq!(r.bytes(16), &[0u8; 16]);
+    if TARGET.is_horizon_779() {
+        assert_eq!(r.u8(), 0); // options (no compression)
+    }
+    assert_eq!(r.remaining(), 0);
 
     write_frame(&mut client, 0x03, &[]).unwrap();
 
-    // 3. sunrise:payloads Query -> Offer -> Echo -> FinishConfiguration
-    let (id, _q) = read_frame(&mut client).unwrap();
+    // 3. Proactive *:payloads and *:menu_extra Queries -> Offer -> Echo -> FinishConfiguration
+    let (id, q_payload) = read_frame(&mut client).unwrap();
     assert_eq!(id, 0x01);
+    assert_eq!(Reader::new(&q_payload).string(), TARGET.payloads_channel());
+    let (id, mq_payload) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x01);
+    assert_eq!(Reader::new(&mq_payload).string(), TARGET.menu_extra_channel());
     let mut offer = Vec::new();
-    push_string(&mut offer, "sunrise:payloads");
+    push_string(&mut offer, TARGET.payloads_channel());
     offer.extend_from_slice(&[0x01, 0x01, 0x00]);
     write_frame(&mut client, 0x02, &offer).unwrap();
 
@@ -693,7 +720,7 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
 
     // 4. LOGIN
     let (id, _login) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_LOGIN);
+    assert_eq!(id, S2C_TARGET_LOGIN);
 
     // 5. Assert Block Updates
     for (expected_pos, expected_state, label) in [
@@ -723,10 +750,10 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
             DEFAULT_PLACEHOLDER_BLOCK_STATE_ID as i32,
             "farmersdelight:cabbage_crate",
         ),
-        (6, VANILLA_777_DANDELION_STATE as i32, "minecraft:dandelion"),
+        (6, VANILLA_TARGET_DANDELION_STATE as i32, "minecraft:dandelion"),
     ] {
         let (id, p) = read_frame(&mut client).unwrap();
-        assert_eq!(id, S2C_777_BLOCK_UPDATE, "packet mismatch for {label}");
+        assert_eq!(id, S2C_TARGET_BLOCK_UPDATE, "packet mismatch for {label}");
         let (pos, state) = decode_block_update_777(&p);
         assert_eq!(pos, expected_pos, "pos mismatch for {label}");
         assert_eq!(state, expected_state, "state mismatch for {label}");
@@ -750,17 +777,17 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         (DEFAULT_PLACEHOLDER_ITEM_ID, "mod_a:mystery_cube"),
     ] {
         let (id, p) = read_frame(&mut client).unwrap();
-        assert_eq!(id, S2C_777_CONTAINER_SET_SLOT, "packet mismatch for {label}");
+        assert_eq!(id, S2C_TARGET_CONTAINER_SET_SLOT, "packet mismatch for {label}");
         assert_eq!(decode_set_slot_777(&p), expected_item, "item mismatch for {label}");
     }
 
     // 7. Assert Entity 500 (addon create:contraption)
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(decode_add_entity_777(&p), (500, ADDON_CONTRAPTION_ENTITY_ID));
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (500, vec![(12, 1, MetaValue::Int(77))])
@@ -768,14 +795,14 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
 
     // 8. Assert Entity 501 (fallback projectile -> sanitized + Small|NoBasePlate|Marker)
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(
         decode_add_entity_777(&p),
         (501, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
     );
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (
@@ -799,14 +826,14 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
 
     // 9. Assert Entity 502 (fallback bear -> sanitized, NO index 15)
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(
         decode_add_entity_777(&p),
         (502, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
     );
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (
@@ -817,14 +844,14 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
 
     // 10. Assert Entity 503 (vanilla zombie unaffected by UPDATE_TAGS referencing modded entity)
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
-    assert_eq!(decode_add_entity_777(&p), (503, VANILLA_777_ZOMBIE_ENTITY));
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (503, VANILLA_TARGET_ZOMBIE_ENTITY));
 
     let (id, _tags) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_UPDATE_TAGS);
+    assert_eq!(id, S2C_TARGET_UPDATE_TAGS);
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (
@@ -838,15 +865,15 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
 
     // 11. Assert Entity 501 removed and respawned as vanilla zombie
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_REMOVE_ENTITIES);
+    assert_eq!(id, S2C_TARGET_REMOVE_ENTITIES);
     assert_eq!(decode_remove_entities_777(&p), vec![501]);
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
-    assert_eq!(decode_add_entity_777(&p), (501, VANILLA_777_ZOMBIE_ENTITY));
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (501, VANILLA_TARGET_ZOMBIE_ENTITY));
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (501, vec![(9, 3, MetaValue::Float(20.0))])
@@ -854,18 +881,18 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
 
     // 12. Assert Entity 504 (fallback with no SET_ENTITY_DATA) does not affect zombie 505
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(
         decode_add_entity_777(&p),
         (504, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
     );
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_ADD_ENTITY);
-    assert_eq!(decode_add_entity_777(&p), (505, VANILLA_777_ZOMBIE_ENTITY));
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (505, VANILLA_TARGET_ZOMBIE_ENTITY));
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (
@@ -878,11 +905,11 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     );
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_REMOVE_ENTITIES);
+    assert_eq!(id, S2C_TARGET_REMOVE_ENTITIES);
     assert_eq!(decode_remove_entities_777(&p), vec![504]);
 
     let (id, p) = read_frame(&mut client).unwrap();
-    assert_eq!(id, S2C_777_SET_ENTITY_DATA);
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
     assert_eq!(
         decode_set_entity_data_777(&p),
         (

@@ -1,0 +1,12 @@
+[package]
+name = "mod-horizon_force_join_neoforge"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "Fallback NeoForge 1.21.1 channel probing and purple-black checkerboard placeholders for horizon_neoforge_bridge."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }

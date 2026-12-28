@@ -1,4 +1,4 @@
-name: Build .smod
+name: Build .smod & .hmod
 
 on:
   push:
@@ -22,8 +22,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Checkout sunrise-neoforge-bridge dependency
-        run: git clone --depth 1 https://github.com/horizon-rust-mod-rewrites/sunrise-neoforge-bridge.git /tmp/sunrise-neoforge-bridge
+      - name: Checkout sunrise-horizon-neoforge-bridge dependency
+        run: git clone --depth 1 https://github.com/horizon-rust-mod-rewrites/sunrise-horizon-neoforge-bridge.git /tmp/sunrise-horizon-neoforge-bridge
 
       - name: Install Linux system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libasound2-dev
@@ -75,12 +75,12 @@ jobs:
             ${{ runner.os }}-smod-build-
 
       - name: Build sunrise_force_join_neoforge.smod
-        run: cargo sunrise-mod build --with /tmp/sunrise-neoforge-bridge --verbose
+        run: cargo sunrise-mod build --with /tmp/sunrise-horizon-neoforge-bridge --verbose
 
       - name: Run unit and integration tests
         run: |
-          if [ ! -e /tmp/sunrise-neoforge-bridge/.sunrise ]; then
-            ln -s "$PWD/.sunrise" /tmp/sunrise-neoforge-bridge/.sunrise
+          if [ ! -e /tmp/sunrise-horizon-neoforge-bridge/.sunrise ]; then
+            ln -s "$PWD/.sunrise" /tmp/sunrise-horizon-neoforge-bridge/.sunrise
           fi
           mkdir -p /tmp/force-join-test
           cat > /tmp/force-join-test/Cargo.toml <<EOF
@@ -93,8 +93,8 @@ jobs:
           path = "$PWD/src/lib.rs"
 
           [dependencies]
-          sunrise-mod-api = { path = "/tmp/sunrise-neoforge-bridge/.sunrise/sdk/api/crates/sunrise-mod-api" }
-          sunrise_neoforge_bridge = { package = "mod-sunrise_neoforge_bridge", path = "/tmp/sunrise-neoforge-bridge" }
+          sunrise-mod-api = { path = "/tmp/sunrise-horizon-neoforge-bridge/.sunrise/sdk/api/crates/sunrise-mod-api" }
+          sunrise_neoforge_bridge = { package = "mod-sunrise_neoforge_bridge", path = "/tmp/sunrise-horizon-neoforge-bridge" }
           EOF
           cargo test --manifest-path /tmp/force-join-test/Cargo.toml
 
@@ -103,4 +103,124 @@ jobs:
         with:
           name: sunrise_force_join_neoforge-smod
           path: target/sunrise-mod/sunrise_force_join_neoforge.smod
+          if-no-files-found: error
+
+  build-hmod:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Horizon commit pin
+        id: horizon-rev
+        run: |
+          HORIZON_REV=$(grep -E '^horizon[[:space:]]*=' horizon/horizon-mod.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "rev=$HORIZON_REV" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout and stage sunrise-horizon-neoforge-bridge dependency
+        run: |
+          git clone --depth 1 https://github.com/horizon-rust-mod-rewrites/sunrise-horizon-neoforge-bridge.git /tmp/sunrise-horizon-neoforge-bridge
+          python3 /tmp/sunrise-horizon-neoforge-bridge/scripts/stage_horizon.py --out /tmp/horizon-neoforge-bridge-stage
+
+      - name: Install Linux system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libasound2-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Restore cargo-horizon-mod cache
+        id: cache-horizon-tool
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-horizon-mod
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-horizon-mod-${{ steps.horizon-rev.outputs.rev }}-${{ hashFiles('rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-horizon-mod-${{ steps.horizon-rev.outputs.rev }}-
+
+      - name: Install cargo-horizon-mod
+        run: |
+          if ! command -v cargo-horizon-mod >/dev/null 2>&1; then
+            cargo install --locked --git https://github.com/horizon-rust/horizon --rev "${{ steps.horizon-rev.outputs.rev }}" cargo-horizon-mod
+          fi
+
+      - name: Save cargo-horizon-mod cache
+        if: steps.cache-horizon-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-horizon-mod
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-horizon-mod-${{ steps.horizon-rev.outputs.rev }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Cache Horizon SDK and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/horizon-stage/.horizon
+            target/horizon-stage/target
+            ~/.cache/horizon-mod
+          key: ${{ runner.os }}-hmod-build-${{ hashFiles('rust-toolchain.toml', 'horizon/horizon-mod.toml', 'horizon/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-hmod-build-
+
+      - name: Stage Horizon package
+        run: python3 scripts/stage_horizon.py --out target/horizon-stage
+
+      - name: Build horizon_force_join_neoforge.hmod
+        working-directory: target/horizon-stage
+        run: |
+          rm -f target/horizon-mod/horizon_force_join_neoforge.hmod
+          set +e
+          OUT=$(cargo horizon-mod build 2>&1)
+          STATUS=$?
+          set -e
+          printf '%s\n' "$OUT"
+          if [ "$STATUS" -ne 0 ]; then
+            if printf '%s\n' "$OUT" | grep -Fq 'horizon_neoforge_bridge' \
+               && [ -f target/horizon-mod/horizon_force_join_neoforge.hmod ]; then
+              echo "Packed horizon_force_join_neoforge.hmod (native mod-to-mod [dependencies] are linked by horizon-launcher native-build)."
+            else
+              exit "$STATUS"
+            fi
+          fi
+
+      - name: Validate built .hmod archive
+        working-directory: target/horizon-stage
+        run: cargo horizon-mod check target/horizon-mod/horizon_force_join_neoforge.hmod
+
+      - name: Run Horizon unit and integration tests
+        run: |
+          if [ ! -e /tmp/horizon-neoforge-bridge-stage/.horizon ]; then
+            ln -s "$PWD/target/horizon-stage/.horizon" /tmp/horizon-neoforge-bridge-stage/.horizon
+          fi
+          mkdir -p /tmp/force-join-horizon-test
+          cat > /tmp/force-join-horizon-test/Cargo.toml <<EOF
+          [package]
+          name = "mod-horizon_force_join_neoforge"
+          version = "0.2.0"
+          edition = "2024"
+
+          [lib]
+          path = "$PWD/target/horizon-stage/src/lib.rs"
+
+          [dependencies]
+          horizon-mod-api = { path = "/tmp/horizon-neoforge-bridge-stage/.horizon/sdk/api/crates/horizon-mod-api" }
+          horizon_neoforge_bridge = { package = "mod-horizon_neoforge_bridge", path = "/tmp/horizon-neoforge-bridge-stage" }
+          EOF
+          cargo +1.99.1 test --manifest-path /tmp/force-join-horizon-test/Cargo.toml
+
+      - name: Upload .hmod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon_force_join_neoforge-hmod
+          path: target/horizon-stage/target/horizon-mod/horizon_force_join_neoforge.hmod
           if-no-files-found: error

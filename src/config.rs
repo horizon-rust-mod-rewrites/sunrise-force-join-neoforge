@@ -228,17 +228,54 @@ impl ModConfig {
 
 fn candidate_config_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    paths.push(PathBuf::from("sunrise-force-join-neoforge.toml"));
-    paths.push(PathBuf::from("config").join("sunrise-force-join-neoforge.toml"));
-    if let Ok(home) = std::env::var("SUNRISE_HOME") {
-        let base = PathBuf::from(home);
-        paths.push(base.join("sunrise-force-join-neoforge.toml"));
-        paths.push(base.join("config").join("sunrise-force-join-neoforge.toml"));
-    }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let base = PathBuf::from(appdata).join("sunrise");
-        paths.push(base.join("sunrise-force-join-neoforge.toml"));
-        paths.push(base.join("config").join("sunrise-force-join-neoforge.toml"));
+    if crate::target::TARGET.is_horizon_779() {
+        let horizon_file = "horizon-force-join-neoforge.toml";
+        let sunrise_file = "sunrise-force-join-neoforge.toml";
+        paths.push(PathBuf::from(horizon_file));
+        paths.push(PathBuf::from("config").join(horizon_file));
+        if let Ok(home) = std::env::var("HORIZON_HOME") {
+            let base = PathBuf::from(home);
+            paths.push(base.join(horizon_file));
+            paths.push(base.join("config").join(horizon_file));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let base = PathBuf::from(appdata).join("horizon");
+            paths.push(base.join(horizon_file));
+            paths.push(base.join("config").join(horizon_file));
+        }
+        paths.push(PathBuf::from(sunrise_file));
+        paths.push(PathBuf::from("config").join(sunrise_file));
+        if let Ok(home) = std::env::var("HORIZON_HOME") {
+            let base = PathBuf::from(home);
+            paths.push(base.join(sunrise_file));
+            paths.push(base.join("config").join(sunrise_file));
+        }
+        if let Ok(home) = std::env::var("SUNRISE_HOME") {
+            let base = PathBuf::from(home);
+            paths.push(base.join(sunrise_file));
+            paths.push(base.join("config").join(sunrise_file));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let horizon_base = PathBuf::from(&appdata).join("horizon");
+            paths.push(horizon_base.join(sunrise_file));
+            paths.push(horizon_base.join("config").join(sunrise_file));
+            let sunrise_base = PathBuf::from(appdata).join("sunrise");
+            paths.push(sunrise_base.join(sunrise_file));
+            paths.push(sunrise_base.join("config").join(sunrise_file));
+        }
+    } else {
+        paths.push(PathBuf::from("sunrise-force-join-neoforge.toml"));
+        paths.push(PathBuf::from("config").join("sunrise-force-join-neoforge.toml"));
+        if let Ok(home) = std::env::var("SUNRISE_HOME") {
+            let base = PathBuf::from(home);
+            paths.push(base.join("sunrise-force-join-neoforge.toml"));
+            paths.push(base.join("config").join("sunrise-force-join-neoforge.toml"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let base = PathBuf::from(appdata).join("sunrise");
+            paths.push(base.join("sunrise-force-join-neoforge.toml"));
+            paths.push(base.join("config").join("sunrise-force-join-neoforge.toml"));
+        }
     }
     paths
 }
@@ -546,5 +583,43 @@ mod tests {
             cfg.item_placeholder_overrides,
             vec![("mymod:*_wand".to_owned(), 1060)]
         );
+    }
+
+    #[test]
+    fn orders_candidate_config_paths_for_target() {
+        let paths = candidate_config_paths();
+        assert!(!paths.is_empty());
+        if crate::target::TARGET.is_horizon_779() {
+            assert_eq!(paths[0], PathBuf::from("horizon-force-join-neoforge.toml"));
+            assert_eq!(
+                paths[1],
+                PathBuf::from("config").join("horizon-force-join-neoforge.toml")
+            );
+            let first_sunrise = paths
+                .iter()
+                .position(|p| {
+                    p.file_name().and_then(|n| n.to_str()) == Some("sunrise-force-join-neoforge.toml")
+                })
+                .expect("expected sunrise config fallback on Horizon");
+            assert!(first_sunrise >= 2);
+            assert!(
+                paths[..first_sunrise]
+                    .iter()
+                    .all(|p| p.file_name().and_then(|n| n.to_str())
+                        == Some("horizon-force-join-neoforge.toml"))
+            );
+        } else {
+            assert_eq!(paths[0], PathBuf::from("sunrise-force-join-neoforge.toml"));
+            assert_eq!(
+                paths[1],
+                PathBuf::from("config").join("sunrise-force-join-neoforge.toml")
+            );
+            assert!(
+                paths
+                    .iter()
+                    .all(|p| p.file_name().and_then(|n| n.to_str())
+                        == Some("sunrise-force-join-neoforge.toml"))
+            );
+        }
     }
 }

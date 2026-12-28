@@ -1,4 +1,7 @@
 /target
 /.sunrise
+/.horizon
 *.smod
 *.smod.zip
+*.hmod
+*.hmod.zip

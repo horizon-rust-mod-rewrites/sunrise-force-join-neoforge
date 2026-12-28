@@ -1,27 +1,33 @@
-# Sunrise Force-Join NeoForge
+# Sunrise / Horizon Force-Join NeoForge
 
-A native Sunrise `26.3` plugin mod built on top of [`sunrise-neoforge-bridge`](https://github.com/horizon-rust-mod-rewrites/sunrise-neoforge-bridge) that lets you join modded NeoForge `1.21.1` servers even when you don't have Sunrise ports for every server mod installed.
+A native plugin mod for **Sunrise `26.3` (protocol `777`, `.smod`)** and **Horizon `26.4.1` (protocol `779`, `.hmod`)** built on top of [`sunrise-horizon-neoforge-bridge`](https://github.com/horizon-rust-mod-rewrites/sunrise-horizon-neoforge-bridge) that lets you join modded NeoForge `1.21.1` servers even when you don't have native ports for every server mod installed.
 
 ## How it works
 
-`sunrise-force-join-neoforge` contains **no mixins and no TCP proxy of its own**. Instead, it depends on `sunrise_neoforge_bridge` (`^0.1`) and plugs into its fallback API hooks:
+This mod contains **no mixins and no TCP proxy of its own**. Instead, it depends on `sunrise_neoforge_bridge` (Sunrise) or `horizon_neoforge_bridge` (Horizon) (`^0.1`) and plugs into its fallback API hooks:
 
-- **Fallback channel probing (`register_channel_probe_provider`)**: When a NeoForge server rejects channel negotiation because of unrecognized modded channels, this mod parses the missing channel IDs, expected versions, and flows and feeds them back into `sunrise_neoforge_bridge` for subsequent connection attempts.
-- **Fallback content placeholders (`register_fallback_block_mapper`, `register_fallback_item_mapper`, `register_fallback_entity_mapper`)**: Maps unclaimed modded block states, items, and entity types to safe Sunrise `26.3` placeholders (preventing client crashes or disconnects), including a pass-through non-solid block placeholder (`minecraft:structure_void`, state `16832`) for crops, plants, carpets, torches, cables, and pipes, and generic category-aware item placeholders (armor, tools/weapons, consumables, books, music discs, spawn eggs, ingots/nuggets/gems/dusts).
-- **Fallback entity metadata sanitization (`register_clientbound_play_filter`)**: Tracks entities spawned through the fallback entity mapper (bounded FIFO retention per connection thread, failing closed to base-entity sanitization if a live fallback entity or active session is evicted while keeping the player entity and known non-fallback spawns untouched), strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and marks small/non-clickable entities (projectiles, seats, displays) with `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags once the server sends the entity's first `SET_ENTITY_DATA` packet (because `sunrise_neoforge_bridge` filters rewrite packets 1-to-1 and cannot inject extra packets from `ADD_ENTITY`).
-- **Optional auto-proxy server list (`register_server_matcher`)**: Lets you list NeoForge servers in `sunrise-force-join-neoforge.toml` so you don't have to prefix them with `nf://`.
+- **Fallback channel probing (`register_channel_probe_provider`)**: When a NeoForge server rejects channel negotiation because of unrecognized modded channels, this mod parses the missing channel IDs, expected versions, and flows and feeds them back into the bridge for subsequent connection attempts.
+- **Fallback content placeholders (`register_fallback_block_mapper`, `register_fallback_item_mapper`, `register_fallback_entity_mapper`)**: Maps unclaimed modded block states, items, and entity types to safe target-specific placeholders (preventing client crashes or disconnects), including a pass-through non-solid block placeholder (`minecraft:structure_void`: state `16832` on Sunrise `777`, `17661` on Horizon `779`) for crops, plants, carpets, torches, cables, and pipes, and generic category-aware item placeholders (armor, tools/weapons, consumables, books, music discs, spawn eggs, ingots/nuggets/gems/dusts).
+- **Fallback entity metadata sanitization (`register_clientbound_play_filter`, `register_fallback_entity_metadata_translator`, `register_session_reconfigure_hook`)**: Tracks entities spawned through the fallback entity mapper (bounded FIFO retention per connection thread, failing closed to base-entity sanitization if a live fallback entity or active session is evicted while keeping the player entity and known non-fallback spawns untouched), strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and re-emits `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags for small/non-clickable entities (projectiles, seats, displays) through the bridge's `EntityMetadataTranslator` hook once the server sends the entity's first `SET_ENTITY_DATA` packet (because 1-to-1 packet filters cannot inject extra packets from `ADD_ENTITY`).
+- **Optional auto-proxy server list (`register_server_matcher`)**: Lets you list NeoForge servers in `horizon-force-join-neoforge.toml` (Horizon, falling back to `sunrise-force-join-neoforge.toml`) or `sunrise-force-join-neoforge.toml` (Sunrise) so you don't have to prefix them with `nf://`.
 
-Because `sunrise_neoforge_bridge` always checks namespace-specific addons first, installing real Sunrise ports alongside this mod (for example, a Create or server-password addon) automatically overrides the fallback placeholders for those mods.
+Because the bridge always checks namespace-specific addons first, installing real Sunrise/Horizon ports alongside this mod (for example, a Create or server-password addon) automatically overrides the fallback placeholders for those mods.
 
 ## Installation (Players)
 
+### Sunrise `26.3`
 1. Download both **`sunrise_neoforge_bridge.smod`** and **`sunrise_force_join_neoforge.smod`**.
 2. Drop both `.smod` files into your `sunrise-native-mods/` folder (or enable both in your Sunrise launcher).
 3. Join any NeoForge `1.21.1` server using `nf://<host>:<port>` (e.g. `nf://play.example.org:25565`).
 
-### Optional Configuration (`sunrise-force-join-neoforge.toml`)
+### Horizon `26.4.1`
+1. Download both **`horizon_neoforge_bridge.hmod`** and **`horizon_force_join_neoforge.hmod`**.
+2. Install both `.hmod` files in your Horizon instance and build native mods via the Horizon launcher (`horizon-launcher native-build ... --trust-native-code`).
+3. Join any NeoForge `1.21.1` server using `nf://<host>:<port>`.
 
-Place `sunrise-force-join-neoforge.toml` in your Sunrise instance folder or `config/` directory:
+### Optional Configuration (`horizon-force-join-neoforge.toml` / `sunrise-force-join-neoforge.toml`)
+
+On Horizon, `horizon-force-join-neoforge.toml` is checked first (in `.`, `config/`, `$HORIZON_HOME`, `%APPDATA%/horizon`), then `sunrise-force-join-neoforge.toml` (`.`, `config/`, `$HORIZON_HOME`, `$SUNRISE_HOME`, `%APPDATA%/horizon`, `%APPDATA%/sunrise`). On Sunrise, `sunrise-force-join-neoforge.toml` is checked in `.`, `config/`, `$SUNRISE_HOME`, and `%APPDATA%/sunrise`.
 
 ```toml
 # Optional: auto-proxy these servers without typing nf://
@@ -29,11 +35,11 @@ servers = [
     "play.example.org:25565",
 ]
 
-# Optional: override fallback Sunrise 26.3 IDs
-# placeholder_block_state_id = 17013            # minecraft:magenta_concrete
-# placeholder_non_solid_block_state_id = 16832  # minecraft:structure_void
-# placeholder_item_id = 691
-# placeholder_entity_type_id = 5                # minecraft:armor_stand
+# Optional: override fallback IDs (Sunrise 26.3 / 777 shown; Horizon 26.4.1 / 779 defaults in parentheses)
+# placeholder_block_state_id = 17013            # minecraft:magenta_concrete (17842 on 779)
+# placeholder_non_solid_block_state_id = 16832  # minecraft:structure_void (17661 on 779)
+# placeholder_item_id = 691                     # minecraft:magenta_concrete (713 on 779)
+# placeholder_entity_type_id = 5                # minecraft:armor_stand (5 on 779)
 
 # Optional: generic category-aware item placeholders (default = true)
 # category_item_placeholders = true
@@ -52,11 +58,11 @@ servers = [
 # Optional: override placeholder IDs per item category
 # (keep TOML tables after all root-level options above)
 # [item_category_placeholders]
-# helmet = 1068       # minecraft:leather_helmet
-# chestplate = 1069   # minecraft:leather_chestplate
-# leggings = 1070     # minecraft:leather_leggings
-# boots = 1071        # minecraft:leather_boots
-# sword = 1045        # minecraft:iron_sword
+# helmet = 1068       # minecraft:leather_helmet (1091 on 779)
+# chestplate = 1069   # minecraft:leather_chestplate (1092 on 779)
+# leggings = 1070     # minecraft:leather_leggings (1093 on 779)
+# boots = 1071        # minecraft:leather_boots (1094 on 779)
+# sword = 1045        # minecraft:iron_sword (1068 on 779)
 
 # Optional: ordered pattern-to-item-ID overrides (first match wins; supports '*' wildcards)
 # [item_placeholder_overrides]
@@ -65,11 +71,27 @@ servers = [
 
 ## Building from Source
 
-Requires the Sunrise `814d486a` SDK (`cargo-sunrise-mod`) and a local checkout or `.smod` of [`sunrise-neoforge-bridge`](https://github.com/horizon-rust-mod-rewrites/sunrise-neoforge-bridge):
+Both targets live on the `main` branch. Horizon uses a flat staging overlay (`horizon/` + `scripts/stage_horizon.py`) because Horizon native builds forbid Cargo `[features]`. CI builds and uploads both `sunrise_force_join_neoforge-smod` and `horizon_force_join_neoforge-hmod` from `.github/workflows/build-smod.yml`.
+
+### Sunrise `26.3` (`.smod`)
+Requires the Sunrise `814d486a` SDK (`cargo-sunrise-mod`) and a local checkout of [`sunrise-horizon-neoforge-bridge`](https://github.com/horizon-rust-mod-rewrites/sunrise-horizon-neoforge-bridge):
 
 ```sh
-cargo sunrise-mod check --with ../sunrise-neoforge-bridge
-cargo sunrise-mod build --with ../sunrise-neoforge-bridge
+cargo sunrise-mod check --with ../sunrise-horizon-neoforge-bridge
+cargo sunrise-mod build --with ../sunrise-horizon-neoforge-bridge
+# -> target/sunrise-mod/sunrise_force_join_neoforge.smod
+```
+
+### Horizon `26.4.1` (`.hmod`)
+Requires the Horizon `050b3041` SDK (`cargo-horizon-mod`) and a staged copy of [`sunrise-horizon-neoforge-bridge`](https://github.com/horizon-rust-mod-rewrites/sunrise-horizon-neoforge-bridge):
+
+```sh
+python3 ../sunrise-horizon-neoforge-bridge/scripts/stage_horizon.py --out /tmp/horizon-neoforge-bridge-stage
+python3 scripts/stage_horizon.py --out target/horizon-stage
+cd target/horizon-stage
+cargo horizon-mod build # packs .hmod; native mod-to-mod [dependencies] are linked by horizon-launcher native-build
+cargo horizon-mod check target/horizon-mod/horizon_force_join_neoforge.hmod
+# -> target/horizon-stage/target/horizon-mod/horizon_force_join_neoforge.hmod
 ```
 
 ## License

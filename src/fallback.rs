@@ -5,54 +5,63 @@
 //! precedence, while unclaimed modded content renders safely as placeholders instead of
 //! crashing or disconnecting Sunrise.
 //!
-//! All default IDs below are verified **Sunrise 26.3 (protocol `777`)** numeric IDs,
-//! because `sunrise_neoforge_bridge` forwards fallback mapper outputs directly to Sunrise.
+//! All default IDs below are verified **Sunrise 26.3 (protocol `777`)** and
+//! **Horizon 26.4.1 (protocol `779`)** numeric IDs, because the bridge forwards
+//! fallback mapper outputs directly to the target client.
 
 use std::collections::BTreeMap;
 
 use crate::config::ModConfig;
+use crate::target::TARGET;
 
-/// Default fallback vanilla Sunrise 26.3 (protocol `777`) block state ID
-/// (`minecraft:magenta_concrete`, state ID `17_013`, opaque full cube), overridden when
-/// `placeholder_block_state_id` is set in `sunrise-force-join-neoforge.toml`.
-pub const DEFAULT_PLACEHOLDER_BLOCK_STATE_ID: u32 = 17_013;
+/// Default fallback vanilla block state ID (`minecraft:magenta_concrete`, opaque full cube):
+/// `17_842` on Horizon `26.4.1` (`779`), `17_013` on Sunrise `26.3` (`777`), overridden when
+/// `placeholder_block_state_id` is set in the config file.
+pub const DEFAULT_PLACEHOLDER_BLOCK_STATE_ID: u32 = if TARGET.is_horizon_779() {
+    17_842
+} else {
+    17_013
+};
 
-/// Default fallback vanilla Sunrise 26.3 (protocol `777`) block state ID for non-solid
-/// modded blocks (`minecraft:structure_void`, mapped from `767` state `12_549` -> `777`
-/// state `16_832`, pass-through with zero collision and no visual occlusion), overridden
-/// when `placeholder_non_solid_block_state_id` is set in `sunrise-force-join-neoforge.toml`.
-pub const DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID: u32 = 16_832;
+/// Default fallback vanilla block state ID for non-solid modded blocks
+/// (`minecraft:structure_void`, pass-through with zero collision and no visual occlusion):
+/// `17_661` on Horizon `26.4.1` (`779`), `16_832` on Sunrise `26.3` (`777`), overridden when
+/// `placeholder_non_solid_block_state_id` is set in the config file.
+pub const DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID: u32 = if TARGET.is_horizon_779() {
+    17_661
+} else {
+    16_832
+};
 
-/// Default fallback Sunrise 26.3 (protocol `777`) item ID (`minecraft:magenta_concrete`,
-/// protocol ID `691`), overridden when `placeholder_item_id` is set in
-/// `sunrise-force-join-neoforge.toml`.
-pub const DEFAULT_PLACEHOLDER_ITEM_ID: i32 = 691;
+/// Default fallback item ID (`minecraft:magenta_concrete`):
+/// `713` on Horizon `26.4.1` (`779`), `691` on Sunrise `26.3` (`777`), overridden when
+/// `placeholder_item_id` is set in the config file.
+pub const DEFAULT_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 713 } else { 691 };
 
-/// Default Sunrise 26.3 (`777`) category placeholder item IDs (verified against `ITEM_NAME_TO_777`).
-pub const DEFAULT_HELMET_PLACEHOLDER_ITEM_ID: i32 = 1_068; // minecraft:leather_helmet
-pub const DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID: i32 = 1_069; // minecraft:leather_chestplate
-pub const DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID: i32 = 1_070; // minecraft:leather_leggings
-pub const DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID: i32 = 1_071; // minecraft:leather_boots
-pub const DEFAULT_SWORD_PLACEHOLDER_ITEM_ID: i32 = 1_045; // minecraft:iron_sword
-pub const DEFAULT_PICKAXE_PLACEHOLDER_ITEM_ID: i32 = 1_047; // minecraft:iron_pickaxe
-pub const DEFAULT_AXE_PLACEHOLDER_ITEM_ID: i32 = 1_048; // minecraft:iron_axe
-pub const DEFAULT_SHOVEL_PLACEHOLDER_ITEM_ID: i32 = 1_046; // minecraft:iron_shovel
-pub const DEFAULT_HOE_PLACEHOLDER_ITEM_ID: i32 = 1_049; // minecraft:iron_hoe
-pub const DEFAULT_BOW_PLACEHOLDER_ITEM_ID: i32 = 1_008; // minecraft:bow
-pub const DEFAULT_SHIELD_PLACEHOLDER_ITEM_ID: i32 = 1_446; // minecraft:shield
-pub const DEFAULT_FOOD_PLACEHOLDER_ITEM_ID: i32 = 1_007; // minecraft:apple
-pub const DEFAULT_POTION_PLACEHOLDER_ITEM_ID: i32 = 1_271; // minecraft:potion
-pub const DEFAULT_BOOK_PLACEHOLDER_ITEM_ID: i32 = 1_146; // minecraft:book
-pub const DEFAULT_MUSIC_DISC_PLACEHOLDER_ITEM_ID: i32 = 1_460; // minecraft:music_disc_13
-pub const DEFAULT_SPAWN_EGG_PLACEHOLDER_ITEM_ID: i32 = 1_282; // minecraft:pig_spawn_egg
-pub const DEFAULT_INGOT_PLACEHOLDER_ITEM_ID: i32 = 1_018; // minecraft:iron_ingot
-pub const DEFAULT_NUGGET_PLACEHOLDER_ITEM_ID: i32 = 1_456; // minecraft:iron_nugget
-pub const DEFAULT_GEM_PLACEHOLDER_ITEM_ID: i32 = 1_012; // minecraft:diamond
-pub const DEFAULT_DUST_PLACEHOLDER_ITEM_ID: i32 = 1_189; // minecraft:glowstone_dust
+/// Default category placeholder item IDs (Horizon `26.4.1` / `779` vs Sunrise `26.3` / `777`).
+pub const DEFAULT_HELMET_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_091 } else { 1_068 }; // minecraft:leather_helmet
+pub const DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_092 } else { 1_069 }; // minecraft:leather_chestplate
+pub const DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_093 } else { 1_070 }; // minecraft:leather_leggings
+pub const DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_094 } else { 1_071 }; // minecraft:leather_boots
+pub const DEFAULT_SWORD_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_068 } else { 1_045 }; // minecraft:iron_sword
+pub const DEFAULT_PICKAXE_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_070 } else { 1_047 }; // minecraft:iron_pickaxe
+pub const DEFAULT_AXE_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_071 } else { 1_048 }; // minecraft:iron_axe
+pub const DEFAULT_SHOVEL_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_069 } else { 1_046 }; // minecraft:iron_shovel
+pub const DEFAULT_HOE_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_072 } else { 1_049 }; // minecraft:iron_hoe
+pub const DEFAULT_BOW_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_031 } else { 1_008 }; // minecraft:bow
+pub const DEFAULT_SHIELD_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_471 } else { 1_446 }; // minecraft:shield
+pub const DEFAULT_FOOD_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_030 } else { 1_007 }; // minecraft:apple
+pub const DEFAULT_POTION_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_295 } else { 1_271 }; // minecraft:potion
+pub const DEFAULT_BOOK_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_170 } else { 1_146 }; // minecraft:book
+pub const DEFAULT_MUSIC_DISC_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_485 } else { 1_460 }; // minecraft:music_disc_13
+pub const DEFAULT_SPAWN_EGG_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_306 } else { 1_282 }; // minecraft:pig_spawn_egg
+pub const DEFAULT_INGOT_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_041 } else { 1_018 }; // minecraft:iron_ingot
+pub const DEFAULT_NUGGET_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_481 } else { 1_456 }; // minecraft:iron_nugget
+pub const DEFAULT_GEM_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_035 } else { 1_012 }; // minecraft:diamond
+pub const DEFAULT_DUST_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1_213 } else { 1_189 }; // minecraft:glowstone_dust
 
-/// Safe vanilla Sunrise 26.3 (protocol `777`) entity type ID (`minecraft:armor_stand`,
-/// protocol ID `5`) used when a server spawns an unknown modded entity type not claimed
-/// by any addon mod.
+/// Safe vanilla entity type ID (`minecraft:armor_stand`, protocol ID `5` on both `777` and `779`)
+/// used when a server spawns an unknown modded entity type not claimed by any addon mod.
 pub const DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID: i32 = 5;
 
 /// `ArmorStand.DATA_CLIENT_FLAGS` (index `15`, `BYTE`): small hitbox and model.
@@ -827,11 +836,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uses_sunrise_26_3_defaults_when_unconfigured() {
+    fn uses_target_defaults_when_unconfigured() {
         let ids = FallbackIds::from_config(&ModConfig::default());
-        assert_eq!(ids.block_state_id, 17_013);
-        assert_eq!(ids.non_solid_block_state_id, 16_832);
-        assert_eq!(ids.item_id, 691);
+        if TARGET.is_horizon_779() {
+            assert_eq!(ids.block_state_id, 17_842);
+            assert_eq!(ids.non_solid_block_state_id, 17_661);
+            assert_eq!(ids.item_id, 713);
+            assert_eq!(DEFAULT_HELMET_PLACEHOLDER_ITEM_ID, 1_091);
+            assert_eq!(DEFAULT_SWORD_PLACEHOLDER_ITEM_ID, 1_068);
+            assert_eq!(DEFAULT_INGOT_PLACEHOLDER_ITEM_ID, 1_041);
+            assert_eq!(DEFAULT_DUST_PLACEHOLDER_ITEM_ID, 1_213);
+        } else {
+            assert_eq!(ids.block_state_id, 17_013);
+            assert_eq!(ids.non_solid_block_state_id, 16_832);
+            assert_eq!(ids.item_id, 691);
+            assert_eq!(DEFAULT_HELMET_PLACEHOLDER_ITEM_ID, 1_068);
+            assert_eq!(DEFAULT_SWORD_PLACEHOLDER_ITEM_ID, 1_045);
+            assert_eq!(DEFAULT_INGOT_PLACEHOLDER_ITEM_ID, 1_018);
+            assert_eq!(DEFAULT_DUST_PLACEHOLDER_ITEM_ID, 1_189);
+        }
         assert_eq!(ids.entity_type_id, 5);
         assert_eq!(ids.block_state_id, DEFAULT_PLACEHOLDER_BLOCK_STATE_ID);
         assert_eq!(

@@ -1,0 +1,17 @@
+id = "horizon_force_join_neoforge"
+name = "Horizon Force-Join NeoForge"
+version = "0.2.0"
+license = "MIT"
+description = "Fallback NeoForge 1.21.1 channel probing and purple-black checkerboard placeholders for horizon_neoforge_bridge."
+authors = ["horizon-rust-mod-rewrites"]
+side = "both"
+api = "0.2"
+capabilities = ["registries"]
+
+[dependencies]
+horizon_neoforge_bridge = "^0.1"
+
+[native]
+game = "26.4.1"
+horizon = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

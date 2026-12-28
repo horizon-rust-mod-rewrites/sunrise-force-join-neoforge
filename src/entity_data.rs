@@ -35,7 +35,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 
-use sunrise_neoforge_bridge::api::SessionInfo;
+use crate::target::bridge::api::{
+    EntityMetadataAction, EntityMetadataContext, EntityMetadataEntry777, SessionInfo,
+};
 
 use crate::fallback::{DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID, FallbackPolicy};
 
@@ -594,6 +596,43 @@ impl FallbackEntityTracker {
             }
         };
         Some(sanitize_fallback_entity_data_767(payload, armor_stand_flags))
+    }
+
+    /// Re-emit precomputed `ArmorStand.DATA_CLIENT_FLAGS` (`index 15`, `BYTE`) through the
+    /// bridge's `EntityMetadataTranslator` hook so the bridge's native `is_placeholder`
+    /// sanitizer does not strip flags injected by [`Self::filter_set_entity_data`].
+    pub fn translate_fallback_entity_metadata(
+        &self,
+        ctx: &EntityMetadataContext<'_>,
+    ) -> EntityMetadataAction {
+        if !ctx.is_placeholder
+            || ctx.index_767 != ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX
+            || ctx.serializer_id_767 != ser_767::BYTE
+            || ctx.raw_value_767.len() != 1
+        {
+            return EntityMetadataAction::Default;
+        }
+        let Some(session) = ctx.session else {
+            return EntityMetadataAction::Default;
+        };
+        let key = ConnectionKey::from_current_thread(session);
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(flags) = guard
+            .fallback_sessions
+            .get(&key)
+            .and_then(|fb| fb.entities.get(&ctx.entity_id).copied())
+            .flatten()
+        else {
+            return EntityMetadataAction::Default;
+        };
+        if ctx.raw_value_767[0] != flags {
+            return EntityMetadataAction::Default;
+        }
+        EntityMetadataAction::Replace(vec![EntityMetadataEntry777::new(
+            ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX,
+            ser_767::BYTE,
+            vec![flags],
+        )])
     }
 }
 

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::config::ModConfig;
 use crate::target::TARGET;
+use crate::target::bridge::api::{EquippableSlot, MappedItem, entity_placeholders};
 
 /// Default fallback vanilla block state ID (`minecraft:magenta_concrete`, opaque full cube):
 /// `17_842` on Horizon `26.4.1` (`779`), `17_013` on Sunrise `26.3` (`777`), overridden when
@@ -62,7 +63,20 @@ pub const DEFAULT_DUST_PLACEHOLDER_ITEM_ID: i32 = if TARGET.is_horizon_779() { 1
 
 /// Safe vanilla entity type ID (`minecraft:armor_stand`, protocol ID `5` on both `777` and `779`)
 /// used when a server spawns an unknown modded entity type not claimed by any addon mod.
-pub const DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID: i32 = 5;
+pub const DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID: i32 = entity_placeholders::ARMOR_STAND;
+
+/// Default rideable/seat/vehicle placeholder entity type ID (`minecraft:minecart`:
+/// `86` on Sunrise `26.3` / `777`, `88` on Horizon `26.4.1` / `779`).
+pub const DEFAULT_RIDEABLE_ENTITY_TYPE_ID: i32 = entity_placeholders::MINECART;
+
+/// Default rideable watercraft placeholder entity type ID (`minecraft:oak_boat`:
+/// `90` on Sunrise `26.3` / `777`, `92` on Horizon `26.4.1` / `779`).
+pub const DEFAULT_WATERCRAFT_ENTITY_TYPE_ID: i32 = entity_placeholders::OAK_BOAT;
+
+/// Default format template for synthesized fallback `ITEM_NAME`.
+pub const DEFAULT_ITEM_NAME_FORMAT: &str = "{name}";
+/// Default format template for synthesized fallback item `LORE`.
+pub const DEFAULT_ITEM_LORE_FORMAT: &str = "{id}";
 
 /// `ArmorStand.DATA_CLIENT_FLAGS` (index `15`, `BYTE`): small hitbox and model.
 pub const ARMOR_STAND_FLAG_SMALL: u8 = 0x01;
@@ -151,6 +165,17 @@ impl ItemCategory {
             _ => None,
         }
     }
+
+    /// Return the corresponding vanilla `minecraft:equippable` slot for wearable armor categories.
+    pub fn equippable_slot(self) -> Option<EquippableSlot> {
+        match self {
+            Self::Helmet => Some(EquippableSlot::Head),
+            Self::Chestplate => Some(EquippableSlot::Chest),
+            Self::Leggings => Some(EquippableSlot::Legs),
+            Self::Boots => Some(EquippableSlot::Feet),
+            _ => None,
+        }
+    }
 }
 
 /// Resolved fallback placeholder IDs from defaults + optional user config.
@@ -160,6 +185,8 @@ pub struct FallbackIds {
     pub non_solid_block_state_id: u32,
     pub item_id: i32,
     pub entity_type_id: i32,
+    pub rideable_entity_type_id: i32,
+    pub watercraft_entity_type_id: i32,
 }
 
 impl FallbackIds {
@@ -175,6 +202,12 @@ impl FallbackIds {
             entity_type_id: cfg
                 .placeholder_entity_type_id
                 .unwrap_or(DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID),
+            rideable_entity_type_id: cfg
+                .placeholder_rideable_entity_type_id
+                .unwrap_or(DEFAULT_RIDEABLE_ENTITY_TYPE_ID),
+            watercraft_entity_type_id: cfg
+                .placeholder_watercraft_entity_type_id
+                .unwrap_or(DEFAULT_WATERCRAFT_ENTITY_TYPE_ID),
         }
     }
 }
@@ -188,9 +221,16 @@ pub struct FallbackPolicy {
     pub category_item_placeholders: bool,
     pub item_category_placeholders: BTreeMap<ItemCategory, i32>,
     pub item_placeholder_overrides: Vec<(String, i32)>,
+    pub preserve_item_identity: bool,
+    pub item_name_format: String,
+    pub item_lore_format: String,
     pub entity_marker: Option<bool>,
     pub entity_small: Option<bool>,
     pub non_clickable_entity_patterns: Vec<String>,
+    pub rideable_entity_placeholders: bool,
+    pub rideable_entity_patterns: Vec<String>,
+    pub watercraft_entity_patterns: Vec<String>,
+    pub non_rideable_entity_patterns: Vec<String>,
 }
 
 impl FallbackPolicy {
@@ -207,9 +247,22 @@ impl FallbackPolicy {
             category_item_placeholders: cfg.category_item_placeholders.unwrap_or(true),
             item_category_placeholders,
             item_placeholder_overrides: cfg.item_placeholder_overrides.clone(),
+            preserve_item_identity: cfg.preserve_item_identity.unwrap_or(true),
+            item_name_format: cfg
+                .item_name_format
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ITEM_NAME_FORMAT.to_owned()),
+            item_lore_format: cfg
+                .item_lore_format
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ITEM_LORE_FORMAT.to_owned()),
             entity_marker: cfg.placeholder_entity_marker,
             entity_small: cfg.placeholder_entity_small,
             non_clickable_entity_patterns: cfg.non_clickable_entity_patterns.clone(),
+            rideable_entity_placeholders: cfg.rideable_entity_placeholders.unwrap_or(true),
+            rideable_entity_patterns: cfg.rideable_entity_patterns.clone(),
+            watercraft_entity_patterns: cfg.watercraft_entity_patterns.clone(),
+            non_rideable_entity_patterns: cfg.non_rideable_entity_patterns.clone(),
         }
     }
 
@@ -259,15 +312,68 @@ impl FallbackPolicy {
         self.ids.item_id
     }
 
-    pub fn map_entity(&self, _resource_id: &str) -> i32 {
+    /// Map a modded item to a vanilla placeholder [`MappedItem`] with optional display name,
+    /// `"namespace:path"` lore, and `minecraft:equippable` slot hint for armor categories.
+    pub fn map_item_extended(&self, resource_id: &str) -> MappedItem {
+        let mut mapped = MappedItem::new(self.map_item(resource_id));
+        if self.preserve_item_identity {
+            let name = format_item_identity(&self.item_name_format, resource_id);
+            mapped = mapped.with_item_name(name);
+            let lore = format_item_identity(&self.item_lore_format, resource_id);
+            if !lore.is_empty() {
+                mapped = mapped.with_lore_line(lore);
+            }
+        } else {
+            // Suppress bridge auto-synthesized ITEM_NAME when identity preservation is disabled.
+            mapped = mapped.with_item_name("");
+        }
+        if self.category_item_placeholders
+            && let Some(slot) = classify_heuristic_item(resource_id)
+                .and_then(ItemCategory::equippable_slot)
+        {
+            mapped = mapped.with_equippable_slot(slot);
+        }
+        mapped
+    }
+
+    pub fn map_entity(&self, resource_id: &str) -> i32 {
+        if self
+            .non_rideable_entity_patterns
+            .iter()
+            .any(|p| matches_resource_pattern(resource_id, p))
+        {
+            return self.ids.entity_type_id;
+        }
+        if self
+            .watercraft_entity_patterns
+            .iter()
+            .any(|p| matches_resource_pattern(resource_id, p))
+        {
+            return self.ids.watercraft_entity_type_id;
+        }
+        if self
+            .rideable_entity_patterns
+            .iter()
+            .any(|p| matches_resource_pattern(resource_id, p))
+        {
+            return self.ids.rideable_entity_type_id;
+        }
+        if self.rideable_entity_placeholders {
+            if is_heuristic_watercraft_entity(resource_id) {
+                return self.ids.watercraft_entity_type_id;
+            }
+            if is_heuristic_rideable_entity(resource_id) {
+                return self.ids.rideable_entity_type_id;
+            }
+        }
         self.ids.entity_type_id
     }
 
     /// Compute optional `ArmorStand.DATA_CLIENT_FLAGS` (`index 15`, `BYTE`) for a
-    /// fallback-remapped entity. Returns `None` when the configured placeholder entity
+    /// fallback-remapped entity. Returns `None` when the mapped placeholder entity
     /// is not `minecraft:armor_stand` or when neither `small` nor `marker` applies.
     pub fn armor_stand_client_flags(&self, resource_id: &str) -> Option<u8> {
-        if self.ids.entity_type_id != DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID {
+        if self.map_entity(resource_id) != DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID {
             return None;
         }
         let marker = self.entity_marker.unwrap_or_else(|| {
@@ -289,6 +395,63 @@ impl FallbackPolicy {
         }
         (flags != 0).then_some(flags)
     }
+}
+
+/// Convert a Minecraft resource ID (e.g. `"mod_a:armor/mythril_helmet"`) into a readable
+/// title-cased display name (e.g. `"Mythril Helmet"`).
+pub fn humanize_resource_id(resource_id: &str) -> String {
+    let trimmed = resource_id.trim();
+    let path = trimmed.split_once(':').map_or(trimmed, |(_, p)| p);
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    let mut out = String::with_capacity(leaf.len());
+    for word in leaf.split('_').filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        trimmed.to_owned()
+    } else {
+        out
+    }
+}
+
+/// Render an item identity format template supporting `{name}`, `{id}`, `{namespace}`, and `{path}`.
+pub fn format_item_identity(template: &str, resource_id: &str) -> String {
+    let id = resource_id.trim();
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let name = humanize_resource_id(id);
+    let mut out = String::with_capacity(template.len() + id.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(tail) = after.strip_prefix("{name}") {
+            out.push_str(&name);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{id}") {
+            out.push_str(id);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{namespace}") {
+            out.push_str(namespace);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{path}") {
+            out.push_str(path);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Match a resource ID (`"namespace:path"`) against a case-insensitive user pattern.
@@ -831,6 +994,159 @@ pub fn is_heuristic_non_clickable_entity(resource_id: &str) -> bool {
     })
 }
 
+fn is_excluded_from_rideable_heuristic(tokens: &[&str]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "projectile"
+                | "arrow"
+                | "bolt"
+                | "bullet"
+                | "spell"
+                | "beam"
+                | "laser"
+                | "particle"
+                | "effect"
+                | "display"
+                | "hologram"
+                | "text"
+                | "label"
+                | "item"
+                | "drop"
+                | "falling"
+                | "part"
+                | "wheel"
+                | "engine"
+                | "motor"
+                | "sail"
+                | "oar"
+                | "paddle"
+                | "anchor"
+                | "hook"
+                | "spawner"
+                | "chest"
+                | "crate"
+                | "dummy"
+                | "hitbox"
+                | "marker"
+        )
+    })
+}
+
+/// Heuristic check for modded watercraft entities (boats, rafts, ships, submarines) that
+/// should use a rideable boat placeholder (`minecraft:oak_boat`) instead of `ArmorStand`.
+pub fn is_heuristic_watercraft_entity(resource_id: &str) -> bool {
+    let id = resource_id.trim().to_ascii_lowercase();
+    let path = id.split_once(':').map_or(id.as_str(), |(_, p)| p);
+    if path.is_empty() || path.starts_with("entity_") {
+        return false;
+    }
+    let tokens: Vec<&str> = path.split(['_', '/']).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() || is_excluded_from_rideable_heuristic(&tokens) {
+        return false;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "boat"
+                | "raft"
+                | "canoe"
+                | "kayak"
+                | "skiff"
+                | "ship"
+                | "vessel"
+                | "yacht"
+                | "dinghy"
+                | "gondola"
+                | "sailboat"
+                | "rowboat"
+                | "motorboat"
+                | "speedboat"
+                | "submarine"
+                | "submersible"
+                | "ferry"
+                | "barge"
+                | "jetski"
+                | "hovercraft"
+        )
+    })
+}
+
+/// Heuristic check for modded seats and land/air vehicles (chairs, stools, carts, cars,
+/// trains, planes, airships) that should use a rideable vehicle placeholder (`minecraft:minecart`).
+pub fn is_heuristic_rideable_entity(resource_id: &str) -> bool {
+    let id = resource_id.trim().to_ascii_lowercase();
+    let path = id.split_once(':').map_or(id.as_str(), |(_, p)| p);
+    if path.is_empty() || path.starts_with("entity_") {
+        return false;
+    }
+    let tokens: Vec<&str> = path.split(['_', '/']).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() || is_excluded_from_rideable_heuristic(&tokens) {
+        return false;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "seat"
+                | "sit"
+                | "sittable"
+                | "chair"
+                | "stool"
+                | "bench"
+                | "couch"
+                | "sofa"
+                | "cushion"
+                | "saddle"
+                | "mount"
+                | "rideable"
+                | "vehicle"
+                | "cart"
+                | "minecart"
+                | "carriage"
+                | "wagon"
+                | "chariot"
+                | "sled"
+                | "sleigh"
+                | "car"
+                | "truck"
+                | "van"
+                | "bus"
+                | "jeep"
+                | "buggy"
+                | "rover"
+                | "tractor"
+                | "bike"
+                | "bicycle"
+                | "motorcycle"
+                | "motorbike"
+                | "scooter"
+                | "atv"
+                | "quad"
+                | "train"
+                | "locomotive"
+                | "tram"
+                | "trolley"
+                | "monorail"
+                | "plane"
+                | "airplane"
+                | "biplane"
+                | "jet"
+                | "helicopter"
+                | "chopper"
+                | "airship"
+                | "zeppelin"
+                | "blimp"
+                | "glider"
+                | "balloon"
+                | "mech"
+                | "mecha"
+                | "speeder"
+                | "hoverbike"
+                | "contraption"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,8 +1292,15 @@ mod tests {
             auto_policy.armor_stand_client_flags("mod_x:magic_projectile"),
             Some(ARMOR_STAND_FLAG_SMALL | ARMOR_STAND_FLAG_NO_BASE_PLATE | ARMOR_STAND_FLAG_MARKER)
         );
+        // Rideable seat maps to MINECART by default, so ArmorStand flags do not apply.
+        assert_eq!(auto_policy.map_entity("create:seat"), DEFAULT_RIDEABLE_ENTITY_TYPE_ID);
+        assert_eq!(auto_policy.armor_stand_client_flags("create:seat"), None);
+        let no_rideable = FallbackPolicy::from_config(&ModConfig {
+            rideable_entity_placeholders: Some(false),
+            ..ModConfig::default()
+        });
         assert_eq!(
-            auto_policy.armor_stand_client_flags("create:seat"),
+            no_rideable.armor_stand_client_flags("create:seat"),
             Some(ARMOR_STAND_FLAG_SMALL | ARMOR_STAND_FLAG_NO_BASE_PLATE | ARMOR_STAND_FLAG_MARKER)
         );
         assert_eq!(
@@ -1139,5 +1462,114 @@ mod tests {
         assert!(matches_resource_pattern("mymod:alpha_beta_gamma", "*_beta_*"));
         assert!(!matches_resource_pattern("mymod:alpha_delta_gamma", "*_beta_*"));
         assert!(!matches_resource_pattern("bare_name", "mymod:*"));
+    }
+
+    #[test]
+    fn extended_item_mapper_preserves_identity_and_armor_equippable_slots() {
+        let policy = FallbackPolicy::from_config(&ModConfig::default());
+
+        let helmet = policy.map_item_extended("mod_a:armor/mythril_helmet");
+        assert_eq!(helmet.item_id, DEFAULT_HELMET_PLACEHOLDER_ITEM_ID);
+        assert_eq!(helmet.item_name.as_deref(), Some("Mythril Helmet"));
+        assert_eq!(helmet.lore, vec!["mod_a:armor/mythril_helmet".to_owned()]);
+        assert_eq!(helmet.equippable_slot, Some(EquippableSlot::Head));
+
+        let chest = policy.map_item_extended("mod_a:steel_cuirass");
+        assert_eq!(chest.equippable_slot, Some(EquippableSlot::Chest));
+        let legs = policy.map_item_extended("mod_a:iron_greaves");
+        assert_eq!(legs.equippable_slot, Some(EquippableSlot::Legs));
+        let boots = policy.map_item_extended("mod_a:leather_shoes");
+        assert_eq!(boots.equippable_slot, Some(EquippableSlot::Feet));
+
+        let sword = policy.map_item_extended("mod_a:ruby_sword");
+        assert_eq!(sword.item_id, DEFAULT_SWORD_PLACEHOLDER_ITEM_ID);
+        assert_eq!(sword.item_name.as_deref(), Some("Ruby Sword"));
+        assert_eq!(sword.lore, vec!["mod_a:ruby_sword".to_owned()]);
+        assert_eq!(sword.equippable_slot, None);
+
+        let custom_fmt = FallbackPolicy::from_config(&ModConfig {
+            item_name_format: Some("[{namespace}] {name}".to_owned()),
+            item_lore_format: Some("Modded: {id}".to_owned()),
+            ..ModConfig::default()
+        });
+        let formatted = custom_fmt.map_item_extended("mekanism:ingot_osmium");
+        assert_eq!(formatted.item_name.as_deref(), Some("[mekanism] Ingot Osmium"));
+        assert_eq!(formatted.lore, vec!["Modded: mekanism:ingot_osmium".to_owned()]);
+
+        let no_identity = FallbackPolicy::from_config(&ModConfig {
+            preserve_item_identity: Some(false),
+            ..ModConfig::default()
+        });
+        let bare = no_identity.map_item_extended("mod_a:ruby_sword");
+        assert_eq!(bare.item_name.as_deref(), Some(""));
+        assert!(bare.lore.is_empty());
+    }
+
+    #[test]
+    fn maps_rideable_seats_vehicles_and_watercraft_with_overrides() {
+        let policy = FallbackPolicy::from_config(&ModConfig::default());
+
+        for seat_or_vehicle in [
+            "furniture:oak_chair",
+            "mod:bar_stool",
+            "mod:sittable_bench",
+            "vehicles:rally_car",
+            "railmod:steam_locomotive",
+            "airmod:biplane",
+            "mod:horse_carriage",
+            "mod:minecart_hopper",
+        ] {
+            assert_eq!(
+                policy.map_entity(seat_or_vehicle),
+                DEFAULT_RIDEABLE_ENTITY_TYPE_ID,
+                "expected MINECART for {seat_or_vehicle}"
+            );
+            assert_eq!(policy.armor_stand_client_flags(seat_or_vehicle), None);
+        }
+
+        for watercraft in [
+            "ships:oak_sailboat",
+            "mod:bamboo_raft",
+            "mod:river_canoe",
+            "mod:deep_submarine",
+            "mod:fishing_boat",
+        ] {
+            assert_eq!(
+                policy.map_entity(watercraft),
+                DEFAULT_WATERCRAFT_ENTITY_TYPE_ID,
+                "expected OAK_BOAT for {watercraft}"
+            );
+            assert_eq!(policy.armor_stand_client_flags(watercraft), None);
+        }
+
+        for non_rideable in [
+            "alexsmobs:grizzly_bear",
+            "mod_x:magic_projectile",
+            "mod:boat_anchor",
+            "mod:car_wheel",
+            "mod:chair_hitbox",
+            "mod:mountain_goat",
+            "unknown:entity_201",
+        ] {
+            assert_eq!(
+                policy.map_entity(non_rideable),
+                DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
+                "expected ArmorStand for {non_rideable}"
+            );
+        }
+
+        let custom = FallbackPolicy::from_config(&ModConfig {
+            placeholder_rideable_entity_type_id: Some(77),
+            placeholder_watercraft_entity_type_id: Some(88),
+            rideable_entity_patterns: vec!["mymod:broom".to_owned()],
+            watercraft_entity_patterns: vec!["mymod:surfboard".to_owned()],
+            non_rideable_entity_patterns: vec!["furniture:oak_chair".to_owned()],
+            ..ModConfig::default()
+        });
+        assert_eq!(custom.map_entity("mymod:broom"), 77);
+        assert_eq!(custom.map_entity("mymod:surfboard"), 88);
+        assert_eq!(custom.map_entity("furniture:oak_chair"), DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID);
+        assert_eq!(custom.map_entity("vehicles:rally_car"), 77);
+        assert_eq!(custom.map_entity("ships:oak_sailboat"), 88);
     }
 }

@@ -4,13 +4,14 @@ use std::sync::{Arc, Once};
 
 use crate::config::ModConfig;
 use crate::entity_data::{
-    FallbackEntityTracker, S2C_767_ADD_ENTITY, S2C_767_BUNDLE_DELIMITER, S2C_767_CUSTOM_PAYLOAD,
-    S2C_767_LOGIN, S2C_767_REMOVE_ENTITIES, S2C_767_RESPAWN, S2C_767_SET_ENTITY_DATA,
-    S2C_767_UPDATE_TAGS,
+    FallbackEntityTracker, S2C_767_ADD_ENTITY, S2C_767_LOGIN, S2C_767_REMOVE_ENTITIES,
+    S2C_767_RESPAWN, S2C_767_SET_ENTITY_DATA, decode_synthetic_spawn_flags_serializer,
 };
 use crate::fallback::FallbackPolicy;
 use crate::probe::{self, LearnedChannel, LearnedFlow};
-use crate::target::bridge::api::{self, ChannelFlow, ChannelProbeContext, ChannelSpec, SessionInfo};
+use crate::target::bridge::api::{
+    self, ChannelFlow, ChannelProbeContext, ChannelSpec, EntityMapContext, SessionInfo,
+};
 
 static REGISTERED: Once = Once::new();
 
@@ -79,24 +80,28 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
         });
 
         let item_policy = Arc::clone(&policy);
-        api::register_fallback_item_mapper(move |resource_id: &str| {
-            Some(item_policy.map_item(resource_id))
+        api::register_fallback_extended_item_mapper(move |resource_id: &str| {
+            Some(item_policy.map_item_extended(resource_id))
         });
 
         let entity_policy = Arc::clone(&policy);
         let mapper_tracker = Arc::clone(&entity_tracker);
-        api::register_fallback_entity_mapper(move |resource_id: &str| {
-            let mapped = entity_policy.map_entity(resource_id);
-            mapper_tracker.on_fallback_entity_mapped(resource_id, mapped, &entity_policy);
+        api::register_fallback_contextual_entity_mapper(move |ctx: &EntityMapContext<'_>| {
+            let mapped = entity_policy.map_entity(ctx.resource_id);
+            mapper_tracker.on_fallback_entity_mapped_with_context(ctx, mapped, &entity_policy);
             Some(mapped)
         });
 
-        // 3. Coordinate SET_ENTITY_DATA sanitization for fallback-remapped entities.
+        // 3. Coordinate spawn-time ArmorStand flags and SET_ENTITY_DATA sanitization for fallback entities.
+        api::register_fallback_entity_data_serializer_decoder(
+            decode_synthetic_spawn_flags_serializer,
+        );
+
         let add_tracker = Arc::clone(&entity_tracker);
-        api::register_clientbound_play_filter(S2C_767_ADD_ENTITY, move |session, payload| {
-            add_tracker.on_add_entity(session, payload);
-            None
-        });
+        api::register_clientbound_play_packet_filter(
+            S2C_767_ADD_ENTITY,
+            move |session, payload| add_tracker.filter_add_entity(session, payload),
+        );
 
         let data_tracker = Arc::clone(&entity_tracker);
         api::register_clientbound_play_filter(S2C_767_SET_ENTITY_DATA, move |session, payload| {
@@ -129,21 +134,6 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
         let reconfig_tracker = Arc::clone(&entity_tracker);
         api::register_session_reconfigure_hook(move |session: &SessionInfo| {
             reconfig_tracker.clear_session(session);
-        });
-
-        api::register_clientbound_play_filter(S2C_767_BUNDLE_DELIMITER, |_session, _payload| {
-            FallbackEntityTracker::clear_pending();
-            None
-        });
-
-        api::register_clientbound_play_filter(S2C_767_CUSTOM_PAYLOAD, |_session, _payload| {
-            FallbackEntityTracker::clear_pending();
-            None
-        });
-
-        api::register_clientbound_play_filter(S2C_767_UPDATE_TAGS, |_session, _payload| {
-            FallbackEntityTracker::clear_pending();
-            None
         });
 
         // 4. AutoModpack (v4 & v5) Login and Configuration bypass.

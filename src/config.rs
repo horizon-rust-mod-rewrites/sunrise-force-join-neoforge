@@ -46,6 +46,31 @@ pub struct ModConfig {
     /// Extra entity resource ID patterns treated as non-clickable `Marker` entities when
     /// `placeholder_entity_marker` is `None`.
     pub non_clickable_entity_patterns: Vec<String>,
+    /// Preserve original modded item identity (humanized `ITEM_NAME` + `"namespace:path"` lore)
+    /// via `sunrise_neoforge_bridge`'s extended item mapper (defaults to `true`).
+    pub preserve_item_identity: Option<bool>,
+    /// Optional format template for synthesized fallback `ITEM_NAME` (`{name}`, `{id}`,
+    /// `{namespace}`, `{path}`; defaults to `"{name}"`).
+    pub item_name_format: Option<String>,
+    /// Optional format template for synthesized fallback item lore (`{id}`, `{name}`,
+    /// `{namespace}`, `{path}`; defaults to `"{id}"`).
+    pub item_lore_format: Option<String>,
+    /// Enable or disable generic rideable/seat/vehicle entity placeholders (`MINECART` /
+    /// `OAK_BOAT`, defaults to `true`).
+    pub rideable_entity_placeholders: Option<bool>,
+    /// Optional override for the placeholder entity type ID used for rideable seats/vehicles
+    /// (defaults to `minecraft:minecart`: `86` on `777`, `88` on `779`).
+    pub placeholder_rideable_entity_type_id: Option<i32>,
+    /// Optional override for the placeholder entity type ID used for rideable watercraft
+    /// (defaults to `minecraft:oak_boat`: `90` on `777`, `92` on `779`).
+    pub placeholder_watercraft_entity_type_id: Option<i32>,
+    /// Extra entity resource ID patterns forced to the rideable vehicle/seat placeholder.
+    pub rideable_entity_patterns: Vec<String>,
+    /// Extra entity resource ID patterns forced to the watercraft placeholder.
+    pub watercraft_entity_patterns: Vec<String>,
+    /// Entity resource ID patterns excluded from rideable/watercraft heuristics so they keep
+    /// the generic placeholder entity (`placeholder_entity_type_id`).
+    pub non_rideable_entity_patterns: Vec<String>,
     /// Enable or disable the built-in AutoModpack (v4 & v5) Login/Configuration bypass
     /// (defaults to `true`).
     pub bypass_automodpack: Option<bool>,
@@ -57,6 +82,9 @@ enum ActiveArray {
     NonSolidBlockPatterns,
     SolidBlockPatterns,
     NonClickableEntityPatterns,
+    RideableEntityPatterns,
+    WatercraftEntityPatterns,
+    NonRideableEntityPatterns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +123,11 @@ impl ModConfig {
                     ActiveArray::SolidBlockPatterns => &mut cfg.solid_block_patterns,
                     ActiveArray::NonClickableEntityPatterns => {
                         &mut cfg.non_clickable_entity_patterns
+                    }
+                    ActiveArray::RideableEntityPatterns => &mut cfg.rideable_entity_patterns,
+                    ActiveArray::WatercraftEntityPatterns => &mut cfg.watercraft_entity_patterns,
+                    ActiveArray::NonRideableEntityPatterns => {
+                        &mut cfg.non_rideable_entity_patterns
                     }
                 };
                 extract_quoted_strings(line, target);
@@ -173,6 +206,54 @@ impl ModConfig {
                         "placeholder_entity_small" => {
                             if let Some(v) = parse_bool(value) {
                                 cfg.placeholder_entity_small = Some(v);
+                            }
+                        }
+                        "preserve_item_identity" => {
+                            if let Some(v) = parse_bool(value) {
+                                cfg.preserve_item_identity = Some(v);
+                            }
+                        }
+                        "item_name_format" => {
+                            if let Some(v) = parse_quoted_string(value) {
+                                cfg.item_name_format = Some(v);
+                            }
+                        }
+                        "item_lore_format" => {
+                            if let Some(v) = parse_quoted_string(value) {
+                                cfg.item_lore_format = Some(v);
+                            }
+                        }
+                        "rideable_entity_placeholders" => {
+                            if let Some(v) = parse_bool(value) {
+                                cfg.rideable_entity_placeholders = Some(v);
+                            }
+                        }
+                        "placeholder_rideable_entity_type_id" => {
+                            if let Some(v) = parse_non_negative_i32(value) {
+                                cfg.placeholder_rideable_entity_type_id = Some(v);
+                            }
+                        }
+                        "placeholder_watercraft_entity_type_id" => {
+                            if let Some(v) = parse_non_negative_i32(value) {
+                                cfg.placeholder_watercraft_entity_type_id = Some(v);
+                            }
+                        }
+                        "rideable_entity_patterns" => {
+                            extract_quoted_strings(value, &mut cfg.rideable_entity_patterns);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::RideableEntityPatterns);
+                            }
+                        }
+                        "watercraft_entity_patterns" => {
+                            extract_quoted_strings(value, &mut cfg.watercraft_entity_patterns);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::WatercraftEntityPatterns);
+                            }
+                        }
+                        "non_rideable_entity_patterns" => {
+                            extract_quoted_strings(value, &mut cfg.non_rideable_entity_patterns);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::NonRideableEntityPatterns);
                             }
                         }
                         "bypass_automodpack" => {
@@ -404,6 +485,36 @@ fn parse_bool(value: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+fn parse_quoted_string(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_owned());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -638,5 +749,40 @@ mod tests {
                         == Some("sunrise-force-join-neoforge.toml"))
             );
         }
+    }
+
+    #[test]
+    fn parses_item_identity_and_rideable_entity_options() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            preserve_item_identity = false
+            item_name_format = "[{namespace}] {name}"
+            item_lore_format = "ID: {id}"
+            rideable_entity_placeholders = true
+            placeholder_rideable_entity_type_id = 86
+            placeholder_watercraft_entity_type_id = 90
+            rideable_entity_patterns = [
+                "mymod:*_mount",
+                "other:hoverboard"
+            ]
+            watercraft_entity_patterns = ["mymod:jet_ski"]
+            non_rideable_entity_patterns = ["mymod:decorative_chair"]
+            "#,
+        );
+        assert_eq!(cfg.preserve_item_identity, Some(false));
+        assert_eq!(cfg.item_name_format.as_deref(), Some("[{namespace}] {name}"));
+        assert_eq!(cfg.item_lore_format.as_deref(), Some("ID: {id}"));
+        assert_eq!(cfg.rideable_entity_placeholders, Some(true));
+        assert_eq!(cfg.placeholder_rideable_entity_type_id, Some(86));
+        assert_eq!(cfg.placeholder_watercraft_entity_type_id, Some(90));
+        assert_eq!(
+            cfg.rideable_entity_patterns,
+            vec!["mymod:*_mount".to_owned(), "other:hoverboard".to_owned()]
+        );
+        assert_eq!(cfg.watercraft_entity_patterns, vec!["mymod:jet_ski".to_owned()]);
+        assert_eq!(
+            cfg.non_rideable_entity_patterns,
+            vec!["mymod:decorative_chair".to_owned()]
+        );
     }
 }

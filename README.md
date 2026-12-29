@@ -6,9 +6,12 @@ A native plugin mod for **Sunrise `26.3` (protocol `777`, `.smod`)** and **Horiz
 
 This mod contains **no mixins and no TCP proxy of its own**. Instead, it depends on `sunrise_neoforge_bridge` (Sunrise) or `horizon_neoforge_bridge` (Horizon) (`^0.1`) and plugs into its fallback API hooks:
 
-- **Fallback channel probing (`register_channel_probe_provider`)**: When a NeoForge server rejects channel negotiation because of unrecognized modded channels, this mod parses the missing channel IDs, expected versions, and flows and feeds them back into the bridge for subsequent connection attempts.
-- **Fallback content placeholders (`register_fallback_block_mapper`, `register_fallback_item_mapper`, `register_fallback_entity_mapper`)**: Maps unclaimed modded block states, items, and entity types to safe target-specific placeholders (preventing client crashes or disconnects), including a pass-through non-solid block placeholder (`minecraft:structure_void`: state `16832` on Sunrise `777`, `17661` on Horizon `779`) for crops, plants, carpets, torches, cables, and pipes, and generic category-aware item placeholders (armor, tools/weapons, consumables, books, music discs, spawn eggs, ingots/nuggets/gems/dusts).
-- **Fallback entity metadata sanitization (`register_clientbound_play_filter`, `register_fallback_entity_metadata_translator`, `register_session_reconfigure_hook`)**: Tracks entities spawned through the fallback entity mapper (bounded FIFO retention per connection thread, failing closed to base-entity sanitization if a live fallback entity or active session is evicted while keeping the player entity and known non-fallback spawns untouched), strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and re-emits `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags for small/non-clickable entities (projectiles, seats, displays) through the bridge's `EntityMetadataTranslator` hook once the server sends the entity's first `SET_ENTITY_DATA` packet (because 1-to-1 packet filters cannot inject extra packets from `ADD_ENTITY`).
+- **Fallback channel probing (`register_channel_probe_provider`)**: When a NeoForge server rejects channel negotiation because of unrecognized modded channels, this mod parses the missing channel IDs, expected versions, and flows into a bounded LRU per-server cache and feeds them back into the bridge for subsequent connection attempts.
+- **Fallback content placeholders (`register_fallback_block_mapper`, `register_fallback_extended_item_mapper`, `register_fallback_contextual_entity_mapper`)**: Maps unclaimed modded block states, items, and entity types to safe target-specific placeholders (preventing client crashes or disconnects), including:
+  - Pass-through non-solid block placeholder (`minecraft:structure_void`: state `16832` on Sunrise `777`, `17661` on Horizon `779`) for crops, plants, carpets, torches, cables, and pipes.
+  - Generic category-aware item placeholders (armor, tools/weapons, consumables, books, music discs, spawn eggs, ingots/nuggets/gems/dusts) that preserve original item identity (humanized `ITEM_NAME` + `"namespace:path"` lore) and attach `minecraft:equippable` slot hints for armor categories.
+  - Generic rideable entity placeholders (`minecraft:minecart` for seats/land/air vehicles, `minecraft:oak_boat` for watercraft) alongside `minecraft:armor_stand` for other entities.
+- **Fallback entity metadata sanitization (`register_clientbound_play_packet_filter`, `register_clientbound_play_filter`, `register_fallback_entity_metadata_translator`, `register_fallback_entity_data_serializer_decoder`, `register_session_reconfigure_hook`)**: Tracks entities directly from `EntityMapContext` (bounded FIFO retention per connection thread, failing closed to base-entity sanitization if a live fallback entity or active session is evicted while keeping the player entity and known non-fallback spawns untouched), strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and emits `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags immediately on `ADD_ENTITY` even when the server never sends `SET_ENTITY_DATA`.
 - **AutoModpack bypass (`register_fallback_login_query_handler`, `register_config_channel`)**: Answers AutoModpack v5 (`automodpack:connect` Login query and Configuration sync with `JoinOutcome.CONTINUE`) and v4 (`automodpack:handshake` JSON echo and `automodpack:data` `"false"`) so players can join AutoModpack-enabled servers without downloading the modpack. Enabled by default (`bypass_automodpack = true`) and registered as a fallback so a real native AutoModpack port can override it.
 - **Optional auto-proxy server list (`register_server_matcher`)**: Lets you list NeoForge servers in `horizon-force-join-neoforge.toml` (Horizon, falling back to `sunrise-force-join-neoforge.toml`) or `sunrise-force-join-neoforge.toml` (Sunrise) so you don't have to prefix them with `nf://`.
 
@@ -42,8 +45,19 @@ servers = [
 # placeholder_item_id = 691                     # minecraft:magenta_concrete (713 on 779)
 # placeholder_entity_type_id = 5                # minecraft:armor_stand (5 on 779)
 
-# Optional: generic category-aware item placeholders (default = true)
+# Optional: generic category-aware item placeholders & identity preservation (default = true)
 # category_item_placeholders = true
+# preserve_item_identity = true
+# item_name_format = "{name}"                   # supports {name}, {id}, {namespace}, {path}
+# item_lore_format = "{id}"                     # supports {name}, {id}, {namespace}, {path}
+
+# Optional: rideable seat/vehicle/watercraft entity placeholders (default = true)
+# rideable_entity_placeholders = true
+# placeholder_rideable_entity_type_id = 86      # minecraft:minecart (88 on 779)
+# placeholder_watercraft_entity_type_id = 90    # minecraft:oak_boat (92 on 779)
+# rideable_entity_patterns = ["mymod:broom"]
+# watercraft_entity_patterns = ["mymod:surfboard"]
+# non_rideable_entity_patterns = ["furniture:oak_chair"]
 
 # Optional: bypass AutoModpack (v4 & v5) Login/Configuration checks (default = true)
 # bypass_automodpack = true
@@ -53,8 +67,7 @@ servers = [
 # solid_block_patterns = ["mymod:torch_block"]
 
 # Optional: control ArmorStand flags on fallback-remapped entities
-# (omitted = auto-detect projectiles, seats, anchors, and displays;
-#  applied starting on the entity's first SET_ENTITY_DATA packet)
+# (omitted = auto-detect projectiles, anchors, and displays; emitted immediately on ADD_ENTITY)
 # placeholder_entity_marker = true
 # placeholder_entity_small = true
 # non_clickable_entity_patterns = ["mymod:ghost_*"]

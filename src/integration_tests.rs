@@ -14,7 +14,8 @@ use crate::fallback::{
     DEFAULT_HELMET_PLACEHOLDER_ITEM_ID, DEFAULT_INGOT_PLACEHOLDER_ITEM_ID,
     DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID, DEFAULT_NON_SOLID_PLACEHOLDER_BLOCK_STATE_ID,
     DEFAULT_PLACEHOLDER_BLOCK_STATE_ID, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID,
-    DEFAULT_PLACEHOLDER_ITEM_ID, DEFAULT_SWORD_PLACEHOLDER_ITEM_ID,
+    DEFAULT_PLACEHOLDER_ITEM_ID, DEFAULT_RIDEABLE_ENTITY_TYPE_ID,
+    DEFAULT_SWORD_PLACEHOLDER_ITEM_ID, DEFAULT_WATERCRAFT_ENTITY_TYPE_ID,
 };
 use crate::target::{TARGET, bridge};
 use bridge::api::{self, EntityMetadataAction, EntityMetadataEntry777};
@@ -368,16 +369,22 @@ fn decode_block_update_777(payload: &[u8]) -> (i64, i32) {
     (pos, state)
 }
 
-fn decode_set_slot_777(payload: &[u8]) -> i32 {
+fn decode_set_slot_777(payload: &[u8]) -> (i32, i32, Vec<u8>) {
     let mut r = Reader::new(payload);
     let _window = r.varint();
     let _state = r.varint();
     let _slot = r.i16();
     let count = r.varint();
     assert_eq!(count, 1);
-    // Trailing component counts/payload belong to the bridge (it may attach
-    // placeholder components); only the mapped item id matters here.
-    r.varint()
+    let item_id = r.varint();
+    let added_components = r.varint();
+    let _removed_components = r.varint();
+    let rest = r.bytes(r.remaining()).to_vec();
+    (item_id, added_components, rest)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn decode_add_entity_777(payload: &[u8]) -> (i32, i32) {
@@ -518,6 +525,8 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
                     (200, "create:contraption"),
                     (201, "mod_x:magic_projectile"),
                     (202, "alexsmobs:grizzly_bear"),
+                    (203, "furniture:oak_chair"),
+                    (204, "ships:oak_sailboat"),
                 ],
             ),
         )
@@ -661,6 +670,12 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         meta_505_after.push(0xFF);
         write_frame(&mut sock, S2C_767_SET_ENTITY_DATA, &meta_505_after).unwrap();
 
+        // 13. Rideable seat (506 -> MINECART), watercraft (507 -> OAK_BOAT), and second bear
+        // (508 -> cached non-marker ArmorStand with zero synthetic SET_ENTITY_DATA).
+        write_frame(&mut sock, S2C_767_ADD_ENTITY, &encode_add_entity(506, 203)).unwrap();
+        write_frame(&mut sock, S2C_767_ADD_ENTITY, &encode_add_entity(507, 204)).unwrap();
+        write_frame(&mut sock, S2C_767_ADD_ENTITY, &encode_add_entity(508, 202)).unwrap();
+
         // Keep socket alive until client reads all packets and sends keep-alive ack (0x18 in 777).
         let _ = read_frame(&mut sock);
     });
@@ -759,32 +774,95 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         assert_eq!(state, expected_state, "state mismatch for {label}");
     }
 
-    // 6. Assert Item Slots
-    for (expected_item, label) in [
-        (ADDON_WRENCH_ITEM_ID, "create:wrench"),
-        (DEFAULT_INGOT_PLACEHOLDER_ITEM_ID, "mekanism:ingot_osmium"),
-        (DEFAULT_HELMET_PLACEHOLDER_ITEM_ID, "mod_a:mythril_helmet"),
+    // 6. Assert Item Slots (mapped ID, preserved display name + lore, and armor EQUIPPABLE)
+    for (expected_item, label, expected_name, is_fallback, is_armor) in [
+        (ADDON_WRENCH_ITEM_ID, "create:wrench", None, false, false),
+        (
+            DEFAULT_INGOT_PLACEHOLDER_ITEM_ID,
+            "mekanism:ingot_osmium",
+            Some("Ingot Osmium"),
+            true,
+            false,
+        ),
+        (
+            DEFAULT_HELMET_PLACEHOLDER_ITEM_ID,
+            "mod_a:mythril_helmet",
+            Some("Mythril Helmet"),
+            true,
+            true,
+        ),
         (
             DEFAULT_CHESTPLATE_PLACEHOLDER_ITEM_ID,
             "mod_a:mythril_chestplate",
+            Some("Mythril Chestplate"),
+            true,
+            true,
         ),
         (
             DEFAULT_LEGGINGS_PLACEHOLDER_ITEM_ID,
             "mod_a:mythril_leggings",
+            Some("Mythril Leggings"),
+            true,
+            true,
         ),
-        (DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID, "mod_a:mythril_boots"),
-        (DEFAULT_SWORD_PLACEHOLDER_ITEM_ID, "mod_a:ruby_sword"),
-        (DEFAULT_PLACEHOLDER_ITEM_ID, "mod_a:mystery_cube"),
+        (
+            DEFAULT_BOOTS_PLACEHOLDER_ITEM_ID,
+            "mod_a:mythril_boots",
+            Some("Mythril Boots"),
+            true,
+            true,
+        ),
+        (
+            DEFAULT_SWORD_PLACEHOLDER_ITEM_ID,
+            "mod_a:ruby_sword",
+            Some("Ruby Sword"),
+            true,
+            false,
+        ),
+        (
+            DEFAULT_PLACEHOLDER_ITEM_ID,
+            "mod_a:mystery_cube",
+            Some("Mystery Cube"),
+            true,
+            false,
+        ),
     ] {
         let (id, p) = read_frame(&mut client).unwrap();
         assert_eq!(id, S2C_TARGET_CONTAINER_SET_SLOT, "packet mismatch for {label}");
-        assert_eq!(decode_set_slot_777(&p), expected_item, "item mismatch for {label}");
+        let (item_id, added_components, comp_bytes) = decode_set_slot_777(&p);
+        assert_eq!(item_id, expected_item, "item mismatch for {label}");
+        if is_fallback {
+            let expected_min_components = if is_armor { 3 } else { 2 };
+            assert!(
+                added_components >= expected_min_components,
+                "expected >= {expected_min_components} components for {label}, got {added_components}"
+            );
+            assert!(
+                contains_subslice(&comp_bytes, label.as_bytes()),
+                "expected original id lore for {label}"
+            );
+            if let Some(name) = expected_name {
+                assert!(
+                    contains_subslice(&comp_bytes, name.as_bytes()),
+                    "expected humanized item name '{name}' for {label}"
+                );
+            }
+        } else {
+            assert_eq!(added_components, 0, "addon item {label} should not get fallback components");
+        }
     }
 
-    // 7. Assert Entity 500 (addon create:contraption)
+    let expected_marker_flags =
+        ARMOR_STAND_FLAG_SMALL | ARMOR_STAND_FLAG_NO_BASE_PLATE | ARMOR_STAND_FLAG_MARKER;
+
+    // 7. Assert Entity 500 (addon create:contraption: first modded spawn probes and drops synthetic entry)
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(decode_add_entity_777(&p), (500, ADDON_CONTRAPTION_ENTITY_ID));
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
+    assert_eq!(decode_set_entity_data_777(&p), (500, vec![]));
 
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
@@ -793,12 +871,19 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         (500, vec![(12, 1, MetaValue::Int(77))])
     );
 
-    // 8. Assert Entity 501 (fallback projectile -> sanitized + Small|NoBasePlate|Marker)
+    // 8. Assert Entity 501 (fallback projectile -> immediate spawn-time ArmorStand flags + sanitized server data)
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(
         decode_add_entity_777(&p),
         (501, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
+    );
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
+    assert_eq!(
+        decode_set_entity_data_777(&p),
+        (501, vec![(15, 0, MetaValue::Byte(expected_marker_flags))])
     );
 
     let (id, p) = read_frame(&mut client).unwrap();
@@ -811,26 +896,22 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
                 (0, 0, MetaValue::Byte(0x20)),
                 (2, 6, MetaValue::OptText(Some("Fireball".to_owned()))),
                 (6, 20, MetaValue::Pose(0)),
-                (
-                    15,
-                    0,
-                    MetaValue::Byte(
-                        ARMOR_STAND_FLAG_SMALL
-                            | ARMOR_STAND_FLAG_NO_BASE_PLATE
-                            | ARMOR_STAND_FLAG_MARKER
-                    )
-                ),
+                (15, 0, MetaValue::Byte(expected_marker_flags)),
             ]
         )
     );
 
-    // 9. Assert Entity 502 (fallback bear -> sanitized, NO index 15)
+    // 9. Assert Entity 502 (fallback bear -> first spawn caches None, sanitized server data has NO index 15)
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(
         decode_add_entity_777(&p),
         (502, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
     );
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
+    assert_eq!(decode_set_entity_data_777(&p), (502, vec![]));
 
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
@@ -879,12 +960,20 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
         (501, vec![(9, 3, MetaValue::Float(20.0))])
     );
 
-    // 12. Assert Entity 504 (fallback with no SET_ENTITY_DATA) does not affect zombie 505
+    // 12. Assert Entity 504 (fallback projectile with NO server SET_ENTITY_DATA) STILL receives
+    // spawn-time ArmorStand.DATA_CLIENT_FLAGS immediately and does not affect zombie 505.
     let (id, p) = read_frame(&mut client).unwrap();
     assert_eq!(id, S2C_TARGET_ADD_ENTITY);
     assert_eq!(
         decode_add_entity_777(&p),
         (504, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
+    );
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
+    assert_eq!(
+        decode_set_entity_data_777(&p),
+        (504, vec![(15, 0, MetaValue::Byte(expected_marker_flags))])
     );
 
     let (id, p) = read_frame(&mut client).unwrap();
@@ -920,6 +1009,26 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
             ]
         )
     );
+
+    // 13. Assert rideable seat (506 -> MINECART), watercraft (507 -> OAK_BOAT), and second bear
+    // (508 -> cached PassThrough with zero synthetic SET_ENTITY_DATA).
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (506, DEFAULT_RIDEABLE_ENTITY_TYPE_ID));
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
+    assert_eq!(decode_set_entity_data_777(&p), (506, vec![]));
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (507, DEFAULT_WATERCRAFT_ENTITY_TYPE_ID));
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_SET_ENTITY_DATA);
+    assert_eq!(decode_set_entity_data_777(&p), (507, vec![]));
+
+    let (id, p) = read_frame(&mut client).unwrap();
+    assert_eq!(id, S2C_TARGET_ADD_ENTITY);
+    assert_eq!(decode_add_entity_777(&p), (508, DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID));
 
     // Signal server to exit cleanly.
     drop(client);

@@ -24,11 +24,12 @@
 //!   fails closed and strips non-base metadata (`>= 8`) for untracked entity IDs (while
 //!   keeping the logged-in player entity and known non-fallback spawns untouched) until
 //!   `LOGIN`, `RESPAWN`, `START_CONFIGURATION`, or disconnect resets the state.
-//! - Because `sunrise_neoforge_bridge::api::PacketFilter` is strictly a 1-to-1 payload
-//!   replacement and cannot synthesize an extra packet during `ADD_ENTITY`, `ArmorStand`
-//!   flags are applied starting on the entity's first `SET_ENTITY_DATA` packet. Native
-//!   flag synthesis on `ADD_ENTITY` depends on `sunrise-neoforge-bridge#37` (and native
-//!   metadata sanitization on `sunrise-neoforge-bridge#26`).
+//! - Uses `register_fallback_contextual_entity_mapper` (`EntityMapContext`) so each
+//!   fallback entity spawn is correlated directly by `(session, entity_id)` without
+//!   relying on thread-local `PENDING_ADD_ENTITY` ordering, and uses
+//!   `register_clientbound_play_packet_filter(S2C_767_ADD_ENTITY, ...)` (`FilterAction::replace_many`)
+//!   to emit synthetic `ArmorStand.DATA_CLIENT_FLAGS` immediately on `ADD_ENTITY` even
+//!   when the server never sends a `SET_ENTITY_DATA` packet.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -36,7 +37,8 @@ use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 
 use crate::target::bridge::api::{
-    EntityMetadataAction, EntityMetadataContext, EntityMetadataEntry777, SessionInfo,
+    DecodedEntityDataSerializer, EntityMapContext, EntityMetadataAction, EntityMetadataContext,
+    EntityMetadataEntry777, FilterAction, SessionInfo,
 };
 
 use crate::fallback::{DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID, FallbackPolicy};
@@ -61,6 +63,25 @@ const MAX_TRACKED_SESSIONS: usize = 64;
 const END_OF_DATA: u8 = 0xFF;
 /// `ArmorStand.DATA_CLIENT_FLAGS` index in both `767` and `777`.
 const ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX: u8 = 15;
+/// Highest vanilla `minecraft:entity_type` protocol ID in NeoForge `1.21.1` (`767`).
+const VANILLA_1_21_1_MAX_ENTITY_ID: i32 = 129;
+/// Maximum cached per-connection `entity_type_767 -> Option<u8>` flag entries.
+const MAX_KNOWN_TYPE_FLAGS: usize = 2_048;
+/// Synthetic out-of-range serializer ID used in spawn-time `SET_ENTITY_DATA` packets so
+/// [`FallbackEntityTracker::translate_fallback_entity_metadata`] can emit `ArmorStand`
+/// flags immediately on `ADD_ENTITY` or drop them cleanly without warnings.
+pub const SYNTHETIC_SPAWN_FLAGS_SERIALIZER_ID: i32 = i32::MAX;
+/// Fallback serializer name synthesized by the bridge for [`SYNTHETIC_SPAWN_FLAGS_SERIALIZER_ID`].
+pub const SYNTHETIC_SPAWN_FLAGS_SERIALIZER_NAME: &str = "unknown:serializer_2147483647";
+
+/// Zero-byte fallback serializer decoder registered for [`SYNTHETIC_SPAWN_FLAGS_SERIALIZER_NAME`].
+pub fn decode_synthetic_spawn_flags_serializer(
+    serializer_name: &str,
+    _remaining: &[u8],
+) -> Option<DecodedEntityDataSerializer> {
+    (serializer_name == SYNTHETIC_SPAWN_FLAGS_SERIALIZER_NAME)
+        .then(|| DecodedEntityDataSerializer::skip(0))
+}
 /// Maximum NBT recursion depth accepted when skipping embedded components/tags.
 const MAX_NBT_DEPTH: usize = 64;
 /// Maximum NBT array/list element count accepted when skipping embedded components/tags.
@@ -246,6 +267,7 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedFifoMap<K, V> {
 struct ConnectionExemptions {
     player_entity_id: Option<i32>,
     known_non_fallback: BoundedFifoMap<i32, ()>,
+    known_type_flags: BoundedFifoMap<i32, Option<u8>>,
     fail_closed_evicted: bool,
 }
 
@@ -270,6 +292,7 @@ impl ConnectionExemptions {
         self.fail_closed_evicted = false;
         if !preserve_player {
             self.player_entity_id = None;
+            self.known_type_flags.clear();
         }
     }
 
@@ -497,6 +520,110 @@ impl FallbackEntityTracker {
         });
     }
 
+    /// Filter a clientbound `ADD_ENTITY` (`0x01`) packet, recording the spawn and, for
+    /// modded entity types that may require spawn-time `ArmorStand.DATA_CLIENT_FLAGS`,
+    /// appending a synthetic `SET_ENTITY_DATA` sentinel so `Marker`/`Small` flags apply
+    /// immediately even if the server never sends `SET_ENTITY_DATA`.
+    pub fn filter_add_entity(&self, session: &SessionInfo, payload: &[u8]) -> FilterAction {
+        self.on_add_entity(session, payload);
+        let mut r = SliceReader::new(payload);
+        let Ok(entity_id) = r.varint() else {
+            return FilterAction::PassThrough;
+        };
+        if r.skip(16).is_err() {
+            return FilterAction::PassThrough;
+        }
+        let Ok(entity_type_767) = r.varint() else {
+            return FilterAction::PassThrough;
+        };
+        let key = ConnectionKey::from_current_thread(session);
+        let cached = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .connections
+                .get(&key)
+                .and_then(|conn| conn.known_type_flags.get(&entity_type_767).copied())
+        };
+        if cached == Some(None) {
+            return FilterAction::PassThrough;
+        }
+        if cached.is_none() && (0..=VANILLA_1_21_1_MAX_ENTITY_ID).contains(&entity_type_767) {
+            return FilterAction::PassThrough;
+        }
+        let mut synthetic = Vec::with_capacity(12);
+        push_varint(&mut synthetic, entity_id);
+        synthetic.push(ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX);
+        push_varint(&mut synthetic, SYNTHETIC_SPAWN_FLAGS_SERIALIZER_ID);
+        synthetic.push(END_OF_DATA);
+        FilterAction::replace_many(vec![
+            (S2C_767_ADD_ENTITY, payload.to_vec()),
+            (S2C_767_SET_ENTITY_DATA, synthetic),
+        ])
+    }
+
+    /// Record a fallback entity spawn directly from the bridge's [`EntityMapContext`],
+    /// avoiding fragile thread-local correlation and ignoring non-spawn lookups (such as
+    /// `UPDATE_TAGS`) where `session` or `entity_id` is absent.
+    pub fn on_fallback_entity_mapped_with_context(
+        &self,
+        ctx: &EntityMapContext<'_>,
+        mapped_type_id: i32,
+        policy: &FallbackPolicy,
+    ) {
+        let (Some(session), Some(entity_id)) = (ctx.session, ctx.entity_id) else {
+            return;
+        };
+        self.record_contextual_fallback_spawn(
+            session,
+            entity_id,
+            ctx.entity_type_767,
+            ctx.resource_id,
+            mapped_type_id,
+            policy,
+        );
+    }
+
+    fn record_contextual_fallback_spawn(
+        &self,
+        session: &SessionInfo,
+        entity_id: i32,
+        entity_type_767: i32,
+        resource_id: &str,
+        mapped_type_id: i32,
+        policy: &FallbackPolicy,
+    ) {
+        let key = ConnectionKey::from_current_thread(session);
+        let displaced_non_fallback = PENDING_ADD_ENTITY.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            if borrow
+                .as_ref()
+                .is_some_and(|p| p.key == key && p.entity_id == entity_id)
+            {
+                borrow.take().and_then(|p| p.displaced_non_fallback)
+            } else {
+                None
+            }
+        });
+        let armor_stand_flags = (mapped_type_id == DEFAULT_PLACEHOLDER_ENTITY_TYPE_ID)
+            .then(|| policy.armor_stand_client_flags(resource_id))
+            .flatten();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let global_evicted = guard.evicted_active_connection;
+        let conn = guard.connection_mut(key.clone(), global_evicted);
+        conn.remove_non_fallback(entity_id);
+        if let Some((entry_gen, restored_id)) = displaced_non_fallback {
+            conn.restore_non_fallback(entry_gen, restored_id, self.max_entities_per_session);
+        }
+        conn.known_type_flags
+            .insert(entity_type_767, armor_stand_flags, MAX_KNOWN_TYPE_FLAGS);
+        guard.record_fallback_entity(
+            key,
+            entity_id,
+            armor_stand_flags,
+            self.max_entities_per_session,
+        );
+    }
+
     /// Correlate a fallback entity mapper invocation with the pending `ADD_ENTITY` spawn
     /// on the current thread, precomputing optional `ArmorStand` flags from `policy`.
     pub fn on_fallback_entity_mapped(
@@ -599,12 +726,23 @@ impl FallbackEntityTracker {
     }
 
     /// Re-emit precomputed `ArmorStand.DATA_CLIENT_FLAGS` (`index 15`, `BYTE`) through the
-    /// bridge's `EntityMetadataTranslator` hook so the bridge's native `is_placeholder`
-    /// sanitizer does not strip flags injected by [`Self::filter_set_entity_data`].
+    /// bridge's `EntityMetadataTranslator` hook — both for synthetic spawn-time flag packets
+    /// emitted by [`Self::filter_add_entity`] and for server `SET_ENTITY_DATA` packets
+    /// sanitized by [`Self::filter_set_entity_data`].
     pub fn translate_fallback_entity_metadata(
         &self,
         ctx: &EntityMetadataContext<'_>,
     ) -> EntityMetadataAction {
+        if ctx.index_767 == ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX
+            && ctx.serializer_id_767 == SYNTHETIC_SPAWN_FLAGS_SERIALIZER_ID
+        {
+            return self.handle_synthetic_spawn_flags(
+                ctx.session,
+                ctx.entity_id,
+                ctx.entity_type_767,
+                ctx.is_placeholder,
+            );
+        }
         if !ctx.is_placeholder
             || ctx.index_767 != ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX
             || ctx.serializer_id_767 != ser_767::BYTE
@@ -633,6 +771,40 @@ impl FallbackEntityTracker {
             ser_767::BYTE,
             vec![flags],
         )])
+    }
+
+    fn handle_synthetic_spawn_flags(
+        &self,
+        session: Option<&SessionInfo>,
+        entity_id: i32,
+        entity_type_767: Option<i32>,
+        is_placeholder: bool,
+    ) -> EntityMetadataAction {
+        let Some(session) = session else {
+            return EntityMetadataAction::Drop;
+        };
+        let key = ConnectionKey::from_current_thread(session);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_placeholder
+            && let Some(flags) = guard
+                .fallback_sessions
+                .get(&key)
+                .and_then(|fb| fb.entities.get(&entity_id).copied())
+                .flatten()
+        {
+            return EntityMetadataAction::Replace(vec![EntityMetadataEntry777::new(
+                ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX,
+                ser_767::BYTE,
+                vec![flags],
+            )]);
+        }
+        if let Some(et) = entity_type_767 {
+            let global_evicted = guard.evicted_active_connection;
+            let conn = guard.connection_mut(key, global_evicted);
+            conn.known_type_flags
+                .insert(et, None, MAX_KNOWN_TYPE_FLAGS);
+        }
+        EntityMetadataAction::Drop
     }
 }
 
@@ -883,6 +1055,21 @@ fn skip_nbt_payload(r: &mut SliceReader<'_>, tag: u8, depth: usize) -> Result<()
             r.skip(bytes)
         }
         _ => Err(()),
+    }
+}
+
+fn push_varint(out: &mut Vec<u8>, value: i32) {
+    let mut u = value as u32;
+    loop {
+        let mut b = (u & 0x7F) as u8;
+        u >>= 7;
+        if u != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if u == 0 {
+            break;
+        }
     }
 }
 
@@ -1874,5 +2061,97 @@ mod tests {
             tracker.filter_set_entity_data(&session_a, &make_meta_with_modded(1)),
             None
         );
+    }
+
+    fn make_add_entity_payload(entity_id: i32, entity_type_767: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_varint(&mut p, entity_id);
+        p.extend_from_slice(&[entity_id as u8; 16]);
+        push_varint(&mut p, entity_type_767);
+        p
+    }
+
+    #[test]
+    fn contextual_entity_mapper_and_spawn_time_flags_without_set_entity_data() {
+        let tracker = FallbackEntityTracker::new();
+        let policy = FallbackPolicy::from_config(&ModConfig::default());
+        let session = SessionInfo::new("play.example.org:25565", "Tester", [1u8; 16]);
+
+        // 1. Vanilla entity (type <= 129) passes through without synthetic SET_ENTITY_DATA.
+        let vanilla_add = make_add_entity_payload(10, 124);
+        assert!(matches!(
+            tracker.filter_add_entity(&session, &vanilla_add),
+            FilterAction::PassThrough
+        ));
+
+        // 2. Modded non-clickable projectile (type 201) emits ADD_ENTITY + synthetic SET_ENTITY_DATA.
+        let proj_add = make_add_entity_payload(20, 201);
+        let action = tracker.filter_add_entity(&session, &proj_add);
+        let packets = match action {
+            FilterAction::Replace { packets, replies } => {
+                assert!(replies.is_empty());
+                packets
+            }
+            other => panic!("expected Replace, got {other:?}"),
+        };
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].0, S2C_767_ADD_ENTITY);
+        assert_eq!(packets[1].0, S2C_767_SET_ENTITY_DATA);
+
+        // Contextual mapper records entity 20 directly.
+        let mapped = policy.map_entity("mod_x:magic_projectile");
+        tracker.record_contextual_fallback_spawn(
+            &session,
+            20,
+            201,
+            "mod_x:magic_projectile",
+            mapped,
+            &policy,
+        );
+
+        // Synthetic serializer decodes 0 bytes and emits ArmorStand flags immediately.
+        assert_eq!(
+            decode_synthetic_spawn_flags_serializer(SYNTHETIC_SPAWN_FLAGS_SERIALIZER_NAME, &[]),
+            Some(DecodedEntityDataSerializer::skip(0))
+        );
+        assert_eq!(
+            decode_synthetic_spawn_flags_serializer("unknown:other", &[]),
+            None
+        );
+        let expected_flags =
+            ARMOR_STAND_FLAG_SMALL | ARMOR_STAND_FLAG_NO_BASE_PLATE | ARMOR_STAND_FLAG_MARKER;
+        assert_eq!(
+            tracker.handle_synthetic_spawn_flags(Some(&session), 20, Some(201), true),
+            EntityMetadataAction::Replace(vec![EntityMetadataEntry777::new(
+                ARMOR_STAND_DATA_CLIENT_FLAGS_INDEX,
+                ser_767::BYTE,
+                vec![expected_flags],
+            )])
+        );
+
+        // 3. First spawn of non-marker modded entity (bear, type 202) caches None -> subsequent spawns PassThrough.
+        let bear_add_1 = make_add_entity_payload(30, 202);
+        assert!(matches!(
+            tracker.filter_add_entity(&session, &bear_add_1),
+            FilterAction::Replace { .. }
+        ));
+        tracker.record_contextual_fallback_spawn(
+            &session,
+            30,
+            202,
+            "alexsmobs:grizzly_bear",
+            policy.map_entity("alexsmobs:grizzly_bear"),
+            &policy,
+        );
+        assert_eq!(
+            tracker.handle_synthetic_spawn_flags(Some(&session), 30, Some(202), true),
+            EntityMetadataAction::Drop
+        );
+        // Second spawn of bear (type 202) now takes the PassThrough fast path!
+        let bear_add_2 = make_add_entity_payload(31, 202);
+        assert!(matches!(
+            tracker.filter_add_entity(&session, &bear_add_2),
+            FilterAction::PassThrough
+        ));
     }
 }

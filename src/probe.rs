@@ -6,11 +6,17 @@
 //! summary, and the channels offered on that attempt.
 //!
 //! This module parses missing channels, version mismatches, and flow mismatches from
-//! NeoForge's disconnect summary and maintains a per-server cache of learned channels
-//! so subsequent connection attempts succeed automatically.
+//! NeoForge's disconnect summary and maintains a bounded per-server LRU cache of learned
+//! channels so subsequent connection attempts succeed automatically without unbounded
+//! memory growth across long-running sessions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
+
+/// Maximum number of distinct servers retained in [`LEARNED_STORE`] before LRU eviction.
+pub const MAX_LEARNED_SERVERS: usize = 64;
+/// Maximum number of learned channels retained per server entry.
+pub const MAX_LEARNED_CHANNELS_PER_SERVER: usize = 4_096;
 
 /// Direction of a learned NeoForge channel (mirrors `sunrise_neoforge_bridge::api::ChannelFlow`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,11 +46,89 @@ impl LearnedChannel {
     }
 }
 
-static LEARNED_STORE: OnceLock<Mutex<HashMap<String, BTreeMap<String, LearnedChannel>>>> =
-    OnceLock::new();
+/// Bounded LRU per-server cache of learned NeoForge channels.
+#[derive(Debug)]
+struct LearnedStore {
+    servers: HashMap<String, BTreeMap<String, LearnedChannel>>,
+    lru_order: VecDeque<String>,
+    max_servers: usize,
+    max_channels_per_server: usize,
+}
 
-fn learned_store() -> &'static Mutex<HashMap<String, BTreeMap<String, LearnedChannel>>> {
-    LEARNED_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+impl LearnedStore {
+    fn new(max_servers: usize, max_channels_per_server: usize) -> Self {
+        Self {
+            servers: HashMap::new(),
+            lru_order: VecDeque::new(),
+            max_servers,
+            max_channels_per_server,
+        }
+    }
+
+    fn touch_lru(&mut self, server_address: &str) {
+        if let Some(pos) = self.lru_order.iter().position(|k| k == server_address) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(server_address.to_owned());
+    }
+
+    fn record_and_get(
+        &mut self,
+        server_address: &str,
+        offered: &[LearnedChannel],
+        parsed: Vec<LearnedChannel>,
+    ) -> Vec<LearnedChannel> {
+        if self.max_servers == 0 || self.max_channels_per_server == 0 {
+            return parsed;
+        }
+
+        if !self.servers.contains_key(server_address) {
+            while self.servers.len() >= self.max_servers {
+                let Some(oldest) = self.lru_order.pop_front() else {
+                    self.servers.clear();
+                    break;
+                };
+                self.servers.remove(&oldest);
+            }
+            self.servers
+                .insert(server_address.to_owned(), BTreeMap::new());
+        }
+        self.touch_lru(server_address);
+
+        let max_channels = self.max_channels_per_server;
+        let entry = self
+            .servers
+            .get_mut(server_address)
+            .expect("server entry just inserted");
+
+        // Seed with any already-offered channels so version/flow refinements preserve them.
+        for ch in offered {
+            if entry.contains_key(&ch.id) {
+                continue;
+            }
+            if entry.len() < max_channels {
+                entry.insert(ch.id.clone(), ch.clone());
+            }
+        }
+        for ch in parsed {
+            if entry.contains_key(&ch.id) || entry.len() < max_channels {
+                entry.insert(ch.id.clone(), ch);
+            }
+        }
+
+        entry.values().cloned().collect()
+    }
+}
+
+static LEARNED_STORE: OnceLock<Mutex<LearnedStore>> = OnceLock::new();
+
+fn learned_store() -> &'static Mutex<LearnedStore> {
+    LEARNED_STORE.get_or_init(|| {
+        Mutex::new(LearnedStore::new(
+            MAX_LEARNED_SERVERS,
+            MAX_LEARNED_CHANNELS_PER_SERVER,
+        ))
+    })
 }
 
 /// Update the per-server learned channel cache from a NeoForge negotiation rejection
@@ -58,17 +142,7 @@ pub fn learn_from_rejection(
     let Ok(mut store) = learned_store().lock() else {
         return parsed;
     };
-    let entry = store.entry(server_address.to_owned()).or_default();
-
-    // Seed with any already-offered channels so version/flow refinements preserve them.
-    for ch in offered {
-        entry.entry(ch.id.clone()).or_insert_with(|| ch.clone());
-    }
-    for ch in parsed {
-        entry.insert(ch.id.clone(), ch);
-    }
-
-    entry.values().cloned().collect()
+    store.record_and_get(server_address, offered, parsed)
 }
 
 /// Parse NeoForge `modded_network_setup_failed` summary strings and generic disconnect
@@ -362,5 +436,74 @@ mod tests {
         let rail = learned.iter().find(|c| c.id == "create:sync_rail_graph").unwrap();
         assert_eq!(rail.version, "6.0.10");
         assert_eq!(rail.flow, LearnedFlow::Clientbound);
+    }
+
+    #[test]
+    fn learned_store_evicts_least_recently_used_server() {
+        let mut store = LearnedStore::new(2, 16);
+
+        let s1 = store.record_and_get(
+            "s1.example.org:25565",
+            &[],
+            vec![LearnedChannel::new("mod_a:net", "1", LearnedFlow::Bidirectional)],
+        );
+        assert_eq!(s1.len(), 1);
+
+        let s2 = store.record_and_get(
+            "s2.example.org:25565",
+            &[],
+            vec![LearnedChannel::new("mod_b:net", "1", LearnedFlow::Bidirectional)],
+        );
+        assert_eq!(s2.len(), 1);
+
+        // Touch s1 so s2 becomes the least recently used entry.
+        let s1_again = store.record_and_get(
+            "s1.example.org:25565",
+            &[],
+            vec![LearnedChannel::new("mod_a:extra", "2", LearnedFlow::Clientbound)],
+        );
+        assert_eq!(s1_again.len(), 2);
+
+        // Inserting s3 must evict s2, keeping s1 and s3.
+        let s3 = store.record_and_get(
+            "s3.example.org:25565",
+            &[],
+            vec![LearnedChannel::new("mod_c:net", "1", LearnedFlow::Serverbound)],
+        );
+        assert_eq!(s3.len(), 1);
+        assert_eq!(store.servers.len(), 2);
+        assert!(store.servers.contains_key("s1.example.org:25565"));
+        assert!(!store.servers.contains_key("s2.example.org:25565"));
+        assert!(store.servers.contains_key("s3.example.org:25565"));
+    }
+
+    #[test]
+    fn learned_store_caps_channels_per_server_while_allowing_updates() {
+        let mut store = LearnedStore::new(4, 2);
+
+        let r1 = store.record_and_get(
+            "cap.example.org:25565",
+            &[],
+            vec![
+                LearnedChannel::new("mod:a", "1", LearnedFlow::Bidirectional),
+                LearnedChannel::new("mod:b", "1", LearnedFlow::Bidirectional),
+                LearnedChannel::new("mod:c", "1", LearnedFlow::Bidirectional),
+            ],
+        );
+        assert_eq!(r1.len(), 2);
+        assert!(r1.iter().any(|c| c.id == "mod:a"));
+        assert!(r1.iter().any(|c| c.id == "mod:b"));
+        assert!(!r1.iter().any(|c| c.id == "mod:c"));
+
+        // Updating an existing channel still succeeds at capacity.
+        let r2 = store.record_and_get(
+            "cap.example.org:25565",
+            &[],
+            vec![LearnedChannel::new("mod:a", "2.0", LearnedFlow::Clientbound)],
+        );
+        assert_eq!(r2.len(), 2);
+        let a = r2.iter().find(|c| c.id == "mod:a").unwrap();
+        assert_eq!(a.version, "2.0");
+        assert_eq!(a.flow, LearnedFlow::Clientbound);
     }
 }

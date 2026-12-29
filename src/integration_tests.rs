@@ -925,3 +925,225 @@ fn end_to_end_precedence_non_solid_blocks_and_entity_data_sanitization() {
     drop(client);
     server_thread.join().unwrap();
 }
+
+fn encode_login_custom_query(transaction_id: i32, channel: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_varint(&mut out, transaction_id);
+    push_string(&mut out, channel);
+    out.extend_from_slice(data);
+    out
+}
+
+fn decode_login_custom_query_answer(payload: &[u8]) -> (i32, bool, Vec<u8>) {
+    let mut r = Reader::new(payload);
+    let tx_id = r.varint();
+    let understood = r.bool();
+    let rest = r.bytes(r.remaining()).to_vec();
+    (tx_id, understood, rest)
+}
+
+#[test]
+fn end_to_end_automodpack_v5_login_and_configuration_bypass() {
+    register_fallback_then_addon_mappers();
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_port = server_listener.local_addr().unwrap().port();
+
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = server_listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // 1. Handshake + Login Hello
+        let (id, _) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x00);
+        let (id, _) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x00);
+
+        // 2. AutoModpack v5 Login CUSTOM_QUERY (automodpack:connect, queryId = -102)
+        let mut connect_json = Vec::new();
+        push_string(&mut connect_json, r#"{"probe":false,"packName":"Modpack"}"#);
+        write_frame(
+            &mut sock,
+            0x04,
+            &encode_login_custom_query(-102, crate::automodpack::CHANNEL_CONNECT, &connect_json),
+        )
+        .unwrap();
+
+        let (id, ans) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x02);
+        assert_eq!(
+            decode_login_custom_query_answer(&ans),
+            (-102, true, vec![crate::automodpack::JOIN_OUTCOME_CONTINUE])
+        );
+
+        // 3. Unhandled Login CUSTOM_QUERY still defaults to understood = false
+        write_frame(
+            &mut sock,
+            0x04,
+            &encode_login_custom_query(7, "unknown:query", &[1, 2, 3]),
+        )
+        .unwrap();
+
+        let (id, ans) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x02);
+        assert_eq!(decode_login_custom_query_answer(&ans), (7, false, Vec::new()));
+
+        // 4. Login Finished -> Configuration
+        let mut lf = Vec::new();
+        lf.extend_from_slice(&[0x33; 16]);
+        push_string(&mut lf, "AutoModpackV5");
+        push_varint(&mut lf, 0);
+        lf.push(1);
+        write_frame(&mut sock, 0x02, &lf).unwrap();
+
+        let (id, _) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x03);
+
+        // 5. AutoModpack v5 Configuration sync payload (automodpack:connect)
+        let mut cfg_payload = Vec::new();
+        push_string(&mut cfg_payload, crate::automodpack::CHANNEL_CONNECT);
+        cfg_payload.extend_from_slice(&connect_json);
+        write_frame(&mut sock, 0x01, &cfg_payload).unwrap();
+
+        let (id, reply_frame) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x02);
+        let mut rr = Reader::new(&reply_frame);
+        assert_eq!(rr.string(), crate::automodpack::CHANNEL_CONNECT);
+        assert_eq!(
+            rr.bytes(rr.remaining()),
+            &[crate::automodpack::JOIN_OUTCOME_CONTINUE]
+        );
+
+        // 6. Finish Configuration
+        write_frame(&mut sock, 0x03, &[]).unwrap();
+        let (id, _) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x03);
+    });
+
+    let nf_addr = format!("nf://127.0.0.1:{server_port}");
+    let proxy_addr = bridge::rewrite_join_address(&nf_addr);
+    let mut client = TcpStream::connect(proxy_addr).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let mut hs = Vec::new();
+    push_varint(&mut hs, CLIENT_PROTOCOL);
+    push_string(&mut hs, "127.0.0.1");
+    hs.extend_from_slice(&25565u16.to_be_bytes());
+    push_varint(&mut hs, 2);
+    write_frame(&mut client, 0x00, &hs).unwrap();
+
+    let mut hello = Vec::new();
+    push_string(&mut hello, "AutoModpackV5");
+    hello.extend_from_slice(&[0x33; 16]);
+    write_frame(&mut client, 0x00, &hello).unwrap();
+
+    let (id, _lf) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x02);
+    write_frame(&mut client, 0x03, &[]).unwrap();
+
+    // Proactive *:payloads and *:menu_extra queries + FinishConfiguration
+    let (id, _) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x01);
+    let (id, _) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x01);
+    let mut offer = Vec::new();
+    push_string(&mut offer, TARGET.payloads_channel());
+    offer.extend_from_slice(&[0x01, 0x01, 0x00]);
+    write_frame(&mut client, 0x02, &offer).unwrap();
+
+    let (id, _) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x01);
+    let (id, _) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x03);
+    write_frame(&mut client, 0x03, &[]).unwrap();
+
+    drop(client);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn end_to_end_automodpack_v4_login_handshake_and_data_bypass() {
+    register_fallback_then_addon_mappers();
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_port = server_listener.local_addr().unwrap().port();
+
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = server_listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let (id, _) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x00);
+        let (id, _) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x00);
+
+        // 1. AutoModpack v4 Login handshake (automodpack:handshake, queryId = -100)
+        let mut hs_json = Vec::new();
+        push_string(
+            &mut hs_json,
+            r#"{"loaders":["neoforge"],"amVersion":"4.0.0","mcVersion":"1.21.1"}"#,
+        );
+        write_frame(
+            &mut sock,
+            0x04,
+            &encode_login_custom_query(-100, crate::automodpack::CHANNEL_HANDSHAKE, &hs_json),
+        )
+        .unwrap();
+
+        let (id, ans) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x02);
+        assert_eq!(decode_login_custom_query_answer(&ans), (-100, true, hs_json));
+
+        // 2. AutoModpack v4 Login data (automodpack:data, queryId = -101)
+        let mut data_json = Vec::new();
+        push_string(&mut data_json, r#"{"link":"https://example.invalid/pack"}"#);
+        write_frame(
+            &mut sock,
+            0x04,
+            &encode_login_custom_query(-101, crate::automodpack::CHANNEL_DATA, &data_json),
+        )
+        .unwrap();
+
+        let (id, ans) = read_frame(&mut sock).unwrap();
+        assert_eq!(id, 0x02);
+        let mut expected_false = Vec::new();
+        push_string(&mut expected_false, "false");
+        assert_eq!(
+            decode_login_custom_query_answer(&ans),
+            (-101, true, expected_false)
+        );
+
+        // 3. Login Finished
+        let mut lf = Vec::new();
+        lf.extend_from_slice(&[0x44; 16]);
+        push_string(&mut lf, "AutoModpackV4");
+        push_varint(&mut lf, 0);
+        lf.push(1);
+        write_frame(&mut sock, 0x02, &lf).unwrap();
+
+        let _ = read_frame(&mut sock);
+    });
+
+    let nf_addr = format!("nf://127.0.0.1:{server_port}");
+    let proxy_addr = bridge::rewrite_join_address(&nf_addr);
+    let mut client = TcpStream::connect(proxy_addr).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let mut hs = Vec::new();
+    push_varint(&mut hs, CLIENT_PROTOCOL);
+    push_string(&mut hs, "127.0.0.1");
+    hs.extend_from_slice(&25565u16.to_be_bytes());
+    push_varint(&mut hs, 2);
+    write_frame(&mut client, 0x00, &hs).unwrap();
+
+    let mut hello = Vec::new();
+    push_string(&mut hello, "AutoModpackV4");
+    hello.extend_from_slice(&[0x44; 16]);
+    write_frame(&mut client, 0x00, &hello).unwrap();
+
+    let (id, _lf) = read_frame(&mut client).unwrap();
+    assert_eq!(id, 0x02);
+
+    drop(client);
+    server_thread.join().unwrap();
+}

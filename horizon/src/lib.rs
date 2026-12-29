@@ -7,7 +7,9 @@
 //! 3. Optional config-driven server matching (`horizon-force-join-neoforge.toml` or
 //!    `sunrise-force-join-neoforge.toml`) in addition to `horizon_neoforge_bridge`'s built-in
 //!    `nf://` prefix.
+//! 4. AutoModpack (`automodpack:*`) Login and Configuration bypass handlers (v4 & v5).
 
+pub mod automodpack;
 pub mod config;
 pub mod entity_data;
 pub mod fallback;

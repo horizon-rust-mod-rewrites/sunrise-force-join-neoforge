@@ -46,6 +46,9 @@ pub struct ModConfig {
     /// Extra entity resource ID patterns treated as non-clickable `Marker` entities when
     /// `placeholder_entity_marker` is `None`.
     pub non_clickable_entity_patterns: Vec<String>,
+    /// Enable or disable the built-in AutoModpack (v4 & v5) Login/Configuration bypass
+    /// (defaults to `true`).
+    pub bypass_automodpack: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +175,11 @@ impl ModConfig {
                                 cfg.placeholder_entity_small = Some(v);
                             }
                         }
+                        "bypass_automodpack" => {
+                            if let Some(v) = parse_bool(value) {
+                                cfg.bypass_automodpack = Some(v);
+                            }
+                        }
                         _ => {}
                     },
                     Section::ItemCategoryPlaceholders => {
@@ -203,6 +211,11 @@ impl ModConfig {
             }
         }
         cfg
+    }
+
+    /// Whether the AutoModpack Login/Configuration bypass is enabled (defaults to `true`).
+    pub fn bypass_automodpack(&self) -> bool {
+        self.bypass_automodpack.unwrap_or(true)
     }
 
     /// Match a raw server address against `self.servers` and return `"host:port"` if matched.
@@ -554,6 +567,7 @@ mod tests {
             placeholder_entity_marker = true
             placeholder_entity_small = false
             non_clickable_entity_patterns = ["mymod:ghost_*"]
+            bypass_automodpack = false
 
             [item_category_placeholders]
             helmet = 1068
@@ -577,6 +591,9 @@ mod tests {
             cfg.non_clickable_entity_patterns,
             vec!["mymod:ghost_*".to_owned()]
         );
+        assert_eq!(cfg.bypass_automodpack, Some(false));
+        assert!(!cfg.bypass_automodpack());
+        assert!(ModConfig::default().bypass_automodpack());
         assert_eq!(cfg.item_category_placeholders.get("helmet"), Some(&1068));
         assert_eq!(cfg.item_category_placeholders.get("sword"), Some(&1045));
         assert_eq!(

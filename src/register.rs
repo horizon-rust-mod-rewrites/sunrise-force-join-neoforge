@@ -146,7 +146,12 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
             None
         });
 
-        // 4. Optional config-driven server matching without typing `nf://`.
+        // 4. AutoModpack (v4 & v5) Login and Configuration bypass.
+        if cfg.bypass_automodpack() {
+            crate::automodpack::register_automodpack_bypass();
+        }
+
+        // 5. Optional config-driven server matching without typing `nf://`.
         if !cfg.servers.is_empty() {
             let matcher_cfg = cfg.clone();
             api::register_server_matcher(move |raw_address: &str| {
@@ -154,7 +159,7 @@ pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
             });
         }
 
-        // 5. Lightweight session lifecycle logging and fallback entity cleanup.
+        // 6. Lightweight session lifecycle logging and fallback entity cleanup.
         let disconnect_tracker = Arc::clone(&entity_tracker);
         api::register_session_hooks(
             |session: &SessionInfo| {

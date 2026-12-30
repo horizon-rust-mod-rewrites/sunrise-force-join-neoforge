@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Once};
 
+use crate::compat::{self, CompatManifest};
 use crate::config::ModConfig;
 use crate::entity_data::{
     FallbackEntityTracker, S2C_767_ADD_ENTITY, S2C_767_LOGIN, S2C_767_REMOVE_ENTITIES,
@@ -32,14 +33,26 @@ fn to_bridge_flow(flow: LearnedFlow) -> ChannelFlow {
 }
 
 pub(crate) fn register_bridge_hooks() {
-    let cfg = ModConfig::load();
-    register_bridge_hooks_with_config(&cfg);
+    let (cfg, config_path) = ModConfig::load_with_path();
+    let manifest = CompatManifest::load_for_config(&cfg, config_path.as_deref());
+    register_bridge_hooks_with_config_and_manifest(&cfg, manifest);
 }
 
+#[cfg(test)]
 pub(crate) fn register_bridge_hooks_with_config(cfg: &ModConfig) {
+    register_bridge_hooks_with_config_and_manifest(cfg, CompatManifest::default());
+}
+
+pub(crate) fn register_bridge_hooks_with_config_and_manifest(
+    cfg: &ModConfig,
+    manifest: CompatManifest,
+) {
     REGISTERED.call_once(|| {
         let policy = Arc::new(FallbackPolicy::from_config(cfg));
         let entity_tracker = Arc::new(FallbackEntityTracker::new());
+
+        // 0. Data-driven external compat manifests (fallback priority so dedicated addons win).
+        compat::register_compat_manifest(manifest);
 
         // 1. Dynamic fallback channel probing when negotiation fails on unknown server channels.
         api::register_channel_probe_provider(|ctx: &ChannelProbeContext| {

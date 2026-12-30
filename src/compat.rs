@@ -246,15 +246,16 @@ impl CompatManifest {
                     continue;
                 }
             };
+            let text_str = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
             let is_json = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                || text.trim_start().starts_with('{');
+                || text_str.trim_start().starts_with('{');
             let (parsed, file_diags) = if is_json {
-                Self::parse_json_with_diagnostics(&text, source_label)
+                Self::parse_json_with_diagnostics(text_str, source_label)
             } else {
-                Self::parse_toml_with_diagnostics(&text, source_label)
+                Self::parse_toml_with_diagnostics(text_str, source_label)
             };
             combined.merge_from(parsed);
             diagnostics.extend(file_diags);
@@ -274,10 +275,11 @@ impl CompatManifest {
         input: &str,
         source_label: &str,
     ) -> (Self, Vec<CompatDiagnostic>) {
+        let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut manifest = Self::default();
         let mut diagnostics = Vec::new();
         let mut section = TomlSection::Root;
-        let mut pending_array: Option<(TomlSection, String, Vec<String>)> = None;
+        let mut pending_array: Option<(TomlSection, String, usize, String)> = None;
 
         for (line_idx, raw_line) in input.lines().enumerate() {
             let line_no = line_idx + 1;
@@ -286,18 +288,27 @@ impl CompatManifest {
                 continue;
             }
 
-            if let Some((arr_section, key, mut items)) = pending_array.take() {
-                extract_toml_strings(line, &mut items);
-                if line.contains(']') {
-                    manifest.insert_spec_array(
-                        arr_section,
-                        &key,
-                        &items,
-                        source_label,
-                        &mut diagnostics,
-                    );
+            if let Some((arr_section, key, start_line, mut raw_buf)) = pending_array.take() {
+                raw_buf.push('\n');
+                raw_buf.push_str(line);
+                if find_unquoted_char(line, ']').is_some() {
+                    match parse_toml_string_array(&raw_buf) {
+                        Ok(items) => manifest.insert_spec_array(
+                            arr_section,
+                            &key,
+                            &items,
+                            source_label,
+                            &mut diagnostics,
+                        ),
+                        Err(err) => diagnostics.push(CompatDiagnostic {
+                            key: format!("spec_arr:{source_label}:{key}"),
+                            message: format!(
+                                "invalid skip spec array for '{key}' in '{source_label}' (line {start_line}): {err}"
+                            ),
+                        }),
+                    }
                 } else {
-                    pending_array = Some((arr_section, key, items));
+                    pending_array = Some((arr_section, key, start_line, raw_buf));
                 }
                 continue;
             }
@@ -344,18 +355,25 @@ impl CompatManifest {
                 }
                 TomlSection::CommandArgumentSkippers | TomlSection::DataComponentSkippers => {
                     if value.starts_with('[') {
-                        let mut items = Vec::new();
-                        extract_toml_strings(value, &mut items);
-                        if value.contains(']') {
-                            manifest.insert_spec_array(
-                                section,
-                                key,
-                                &items,
-                                source_label,
-                                &mut diagnostics,
-                            );
+                        if find_unquoted_char(value, ']').is_some() {
+                            match parse_toml_string_array(value) {
+                                Ok(items) => manifest.insert_spec_array(
+                                    section,
+                                    key,
+                                    &items,
+                                    source_label,
+                                    &mut diagnostics,
+                                ),
+                                Err(err) => diagnostics.push(CompatDiagnostic {
+                                    key: format!("spec_arr:{source_label}:{key}"),
+                                    message: format!(
+                                        "invalid skip spec array for '{key}' in '{source_label}' (line {line_no}): {err}"
+                                    ),
+                                }),
+                            }
                         } else {
-                            pending_array = Some((section, key.to_owned(), items));
+                            pending_array =
+                                Some((section, key.to_owned(), line_no, value.to_owned()));
                         }
                     } else if let Some(spec_str) = parse_toml_quoted_string(value) {
                         manifest.insert_spec_str(
@@ -374,11 +392,19 @@ impl CompatManifest {
                         });
                     }
                 }
-                TomlSection::Root | TomlSection::Unknown => {}
+                TomlSection::Root => {
+                    diagnostics.push(CompatDiagnostic {
+                        key: format!("root_key:{source_label}:{key}"),
+                        message: format!(
+                            "ignoring key '{key}' outside any compat manifest section in '{source_label}' (line {line_no})"
+                        ),
+                    });
+                }
+                TomlSection::Unknown => {}
             }
         }
 
-        if let Some((_, key, _)) = pending_array {
+        if let Some((_, key, _, _)) = pending_array {
             diagnostics.push(CompatDiagnostic {
                 key: format!("unterminated_array:{source_label}:{key}"),
                 message: format!(
@@ -402,6 +428,7 @@ impl CompatManifest {
         input: &str,
         source_label: &str,
     ) -> (Self, Vec<CompatDiagnostic>) {
+        let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut manifest = Self::default();
         let mut diagnostics = Vec::new();
 
@@ -815,8 +842,9 @@ fn discover_manifest_paths(cfg: &ModConfig, config_path: Option<&Path>) -> Vec<P
         }
     };
 
-    // 1. Auto-discovered single files and drop-in directories (oldest/lowest priority first).
-    for dir in &base_dirs {
+    // 1. Auto-discovered single files and drop-in directories (lowest priority first so
+    //    higher-priority directories override lower-priority ones when merged).
+    for dir in base_dirs.iter().rev() {
         for name in file_names {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -876,15 +904,22 @@ fn emit_diagnostics(diagnostics: &[CompatDiagnostic]) {
 }
 
 fn warn_once(key: &str, message: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut guard) = set.lock() {
-        if guard.contains(key) {
+    static SEEN: OnceLock<Mutex<(HashSet<String>, bool)>> = OnceLock::new();
+    let state = SEEN.get_or_init(|| Mutex::new((HashSet::new(), false)));
+    if let Ok(mut guard) = state.lock() {
+        if guard.0.contains(key) {
             return;
         }
-        if guard.len() < MAX_WARN_KEYS {
-            guard.insert(key.to_owned());
+        if guard.0.len() >= MAX_WARN_KEYS {
+            if !guard.1 {
+                guard.1 = true;
+                eprintln!(
+                    "[force-join][compat] warning: reached diagnostic limit ({MAX_WARN_KEYS}); suppressing further compat manifest warnings"
+                );
+            }
+            return;
         }
+        guard.0.insert(key.to_owned());
     }
     eprintln!("[force-join][compat] warning: {message}");
 }
@@ -998,6 +1033,9 @@ fn skip_nbt_payload(r: &mut WireReader<'_>, tag: u8, depth: usize) -> Option<()>
             let len = r.i32()?;
             if len <= 0 {
                 return Some(());
+            }
+            if elem_tag == 0 {
+                return None;
             }
             let len = len as usize;
             if len > MAX_NBT_CONTAINER_LEN {
@@ -1114,29 +1152,97 @@ fn parse_toml_quoted_string(value: &str) -> Option<String> {
     None
 }
 
-fn extract_toml_strings(segment: &str, out: &mut Vec<String>) {
-    let mut chars = segment.chars();
-    while let Some(c) = chars.next() {
-        if c == '"' || c == '\'' {
-            let delim = c;
-            let mut buf = String::new();
-            while let Some(ch) = chars.next() {
-                if delim == '"' && ch == '\\' {
-                    if let Some(esc) = chars.next() {
-                        buf.push(esc);
-                    }
-                    continue;
-                }
-                if ch == delim {
-                    break;
-                }
-                buf.push(ch);
-            }
-            if !buf.is_empty() {
-                out.push(buf);
-            }
+fn find_unquoted_char(s: &str, target: char) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == target => return Some(idx),
+            None => {}
         }
     }
+    None
+}
+
+fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, &'static str> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return Err("expected '[' to start array");
+    };
+    let Some(close_idx) = find_unquoted_char(rest, ']') else {
+        return Err("unterminated array");
+    };
+    let trailing = rest[close_idx + 1..].trim();
+    if !trailing.is_empty() {
+        return Err("unexpected trailing characters after ']'");
+    }
+    let inner = &rest[..close_idx];
+    let mut items = Vec::new();
+    let mut chars = inner.chars().peekable();
+
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&delim) = chars.peek() else {
+            break;
+        };
+        if delim != '"' && delim != '\'' {
+            return Err("all array elements must be quoted strings");
+        }
+        chars.next();
+        let mut buf = String::new();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if delim == '"' && ch == '\\' {
+                match chars.next() {
+                    Some('"') => buf.push('"'),
+                    Some('\\') => buf.push('\\'),
+                    Some('n') => buf.push('\n'),
+                    Some('t') => buf.push('\t'),
+                    Some(other) => {
+                        buf.push('\\');
+                        buf.push(other);
+                    }
+                    None => return Err("unterminated escape sequence in array string"),
+                }
+                continue;
+            }
+            if ch == delim {
+                closed = true;
+                break;
+            }
+            buf.push(ch);
+        }
+        if !closed {
+            return Err("unterminated string in array");
+        }
+        if buf.is_empty() {
+            return Err("empty string element in array");
+        }
+        items.push(buf);
+
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            Some(',') => {
+                chars.next();
+            }
+            None => break,
+            Some(_) => return Err("expected ',' or ']' after array element"),
+        }
+    }
+
+    Ok(items)
 }
 
 // ===========================================================================
@@ -1295,7 +1401,22 @@ impl<'a> JsonParser<'a> {
                     b't' => out.push('\t'),
                     b'u' => {
                         let code = self.parse_hex4()?;
-                        if let Some(ch) = char::from_u32(u32::from(code)) {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired high surrogate in JSON string");
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate in JSON string");
+                            }
+                            let cp = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            let ch = char::from_u32(cp)
+                                .ok_or("invalid unicode surrogate pair in JSON string")?;
+                            out.push(ch);
+                        } else if let Some(ch) = char::from_u32(u32::from(code)) {
                             out.push(ch);
                         } else {
                             return Err("invalid unicode escape in JSON string");
@@ -1625,5 +1746,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_empty_tag_end_nbt_list_and_accepts_empty_one() {
+        // TAG_List (9) of TAG_End (0) with length 0 is valid (empty list).
+        let empty_list = [9u8, 0, 0, 0, 0, 0, 0xAA];
+        assert_eq!(
+            WireSkipSpec::parse_str("nbt_tag").unwrap().skip(&empty_list),
+            Some(6)
+        );
+        // TAG_List (9) of TAG_End (0) with length > 0 is malformed and must be rejected.
+        let bad_list = [9u8, 0, 0, 0x0F, 0x42, 0x40];
+        assert_eq!(
+            WireSkipSpec::parse_str("nbt_tag").unwrap().skip(&bad_list),
+            None
+        );
+    }
+
+    #[test]
+    fn toml_rejects_malformed_arrays_root_keys_and_handles_bom_and_json_surrogates() {
+        let toml = "\u{FEFF}            stray_root_key = 1\n            [command_argument_skippers]\n            \"mymod:valid\" = [\"varint\", \"bool\"]\n            \"mymod:bad_num\" = [\"varint\", 123]\n            \"mymod:bad_empty\" = [\"varint\", \"\"]\n            \"mymod:bad_bracket\" = [\"varint\", \"bad]op\"]\n";
+        let (manifest, diags) = CompatManifest::parse_toml_with_diagnostics(toml, "edge.toml");
+        assert_eq!(manifest.command_argument_skippers.len(), 1);
+        assert!(manifest.command_argument_skippers.contains_key("mymod:valid"));
+        assert_eq!(diags.len(), 4, "expected 4 diagnostics, got: {diags:?}");
+
+        // UTF-8 BOM + UTF-16 surrogate pair in JSON metadata must parse cleanly.
+        let json = "\u{FEFF}{\"_note\": \"\\uD83D\\uDE00\", \"block_state_counts\": {\"mymod:ok\": 3}}";
+        let (jmanifest, jdiags) = CompatManifest::parse_json_with_diagnostics(json, "bom.json");
+        assert_eq!(jmanifest.block_state_counts.get("mymod:ok"), Some(&3));
+        assert_eq!(jdiags.len(), 1);
     }
 }

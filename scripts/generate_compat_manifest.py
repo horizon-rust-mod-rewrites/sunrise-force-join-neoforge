@@ -60,7 +60,7 @@ def extract_block_state_counts(
             count = len(states)
         else:
             props = entry.get("properties")
-            if isinstance(props, dict) and props:
+            if isinstance(props, dict):
                 lengths = [len(v) for v in props.values() if isinstance(v, list) and len(v) > 0]
                 if len(lengths) == len(props):
                     count = math.prod(lengths)
@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--include-vanilla",
         action="store_true",
-        help="Include minecraft:* entries (omitted by default; bridge uses built-in vanilla counts)",
+        help="Include minecraft:* entries for inspection/diffing (omitted by default; the runtime manifest loader ignores minecraft:* and uses built-in vanilla counts)",
     )
     args = parser.parse_args(argv)
 

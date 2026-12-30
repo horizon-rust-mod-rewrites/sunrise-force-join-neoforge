@@ -171,7 +171,8 @@ pub fn parse_disconnect_channels(
                 .map(|existing| (*existing).clone())
                 .unwrap_or_else(|| LearnedChannel::new(id, "1", LearnedFlow::Bidirectional));
 
-            if let Some(version) = extract_expected_version(detail) {
+            let offered_ver = offered_map.get(id).map(|c| c.version.as_str());
+            if let Some(version) = extract_expected_version(detail, offered_ver) {
                 ch.version = version;
             }
             if let Some(flow) = extract_flow_hint(detail) {
@@ -187,12 +188,13 @@ pub fn parse_disconnect_channels(
             if is_ignored_namespace(&id) {
                 continue;
             }
+            let offered_ver = offered_map.get(id.as_str()).map(|c| c.version.as_str());
             let mut ch = offered_map
                 .get(id.as_str())
                 .map(|existing| (*existing).clone())
                 .unwrap_or_else(|| LearnedChannel::new(&id, "1", LearnedFlow::Bidirectional));
 
-            if let Some(version) = extract_expected_version(seg) {
+            if let Some(version) = extract_expected_version(seg, offered_ver) {
                 ch.version = version;
             }
             if let Some(flow) = extract_flow_hint(seg) {
@@ -269,14 +271,10 @@ fn is_ignored_namespace(id: &str) -> bool {
 }
 
 /// Extract an expected NeoForge channel version from a mismatch detail string.
-fn extract_expected_version(detail: &str) -> Option<String> {
+fn extract_expected_version(detail: &str, offered_version: Option<&str>) -> Option<String> {
     let lower = detail.to_ascii_lowercase();
-    // NeoForge raw translation key (NetworkComponentNegotiator.java:183):
-    // `neoforge.network.negotiation.failure.version.mismatch <client_ver> <server_ver>`
-    let raw_marker = "version.mismatch ";
-    if let Some(pos) = lower.find(raw_marker) {
-        let after = detail[pos + raw_marker.len()..].trim_start();
-        let mut tokens = after.split_whitespace().filter_map(|raw| {
+    fn clean_tokens(after: &str) -> impl Iterator<Item = String> + '_ {
+        after.split_whitespace().filter_map(|raw| {
             let cleaned: String = raw
                 .trim_start_matches(['"', '\'', '(', '[', ':'])
                 .chars()
@@ -287,10 +285,36 @@ fn extract_expected_version(detail: &str) -> Option<String> {
             } else {
                 Some(cleaned)
             }
-        });
+        })
+    }
+
+    // NeoForge 21.1.248 `NetworkComponentNegotiator.validateComponent(server, client, "client")`
+    // emits `neoforge.network.negotiation.failure.version.mismatch <server_ver> <client_ver>`,
+    // even though `en_us.json` describes them in the reverse order. Prefer `first` (wire order),
+    // unless `first` matches our offered version and `second` differs.
+    let raw_marker = "version.mismatch ";
+    if let Some(pos) = lower.find(raw_marker) {
+        let after = detail[pos + raw_marker.len()..].trim_start();
+        let mut tokens = clean_tokens(after);
         let first = tokens.next();
         let second = tokens.next();
-        if let Some(server_ver) = second.or(first) {
+        return match (first, second) {
+            (Some(a), Some(b)) => {
+                if offered_version.is_some_and(|cur| a == cur && b != cur) {
+                    Some(b)
+                } else {
+                    Some(a)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, _) => None,
+        };
+    }
+
+    let missing_marker = "version.server.missing ";
+    if let Some(pos) = lower.find(missing_marker) {
+        let after = detail[pos + missing_marker.len()..].trim_start();
+        if let Some(server_ver) = clean_tokens(after).next() {
             return Some(server_ver);
         }
     }
@@ -321,20 +345,41 @@ fn extract_expected_version(detail: &str) -> Option<String> {
 
 /// Infer channel flow from NeoForge flow mismatch messages.
 ///
-/// For two-argument NeoForge keys such as
-/// `neoforge.network.negotiation.failure.flow.client.mismatch CLIENTBOUND SERVERBOUND`,
-/// the first flow token is the server's expected flow, so we prefer the earliest match.
+/// - `flow.server.missing <client_flow>` means the server expects `Bidirectional`.
+/// - `flow.server.mismatch <client_flow> <server_flow>` puts the server flow second.
+/// - `flow.client.mismatch <server_flow> <client_flow>` puts the server flow first.
 fn extract_flow_hint(detail: &str) -> Option<LearnedFlow> {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("flow.server.missing") {
+        return Some(LearnedFlow::Bidirectional);
+    }
+
     let upper = detail.to_ascii_uppercase();
-    [
+    let needles = [
         ("BIDIRECTIONAL", LearnedFlow::Bidirectional),
         ("SERVERBOUND", LearnedFlow::Serverbound),
         ("CLIENTBOUND", LearnedFlow::Clientbound),
-    ]
-    .into_iter()
-    .filter_map(|(needle, flow)| upper.find(needle).map(|pos| (pos, flow)))
-    .min_by_key(|(pos, _)| *pos)
-    .map(|(_, flow)| flow)
+    ];
+    let mut matches: Vec<(usize, LearnedFlow)> = Vec::new();
+    let mut pos = 0;
+    while pos < upper.len() {
+        let rest = &upper[pos..];
+        let next = needles
+            .iter()
+            .filter_map(|&(needle, flow)| rest.find(needle).map(|off| (pos + off, needle.len(), flow)))
+            .min_by_key(|&(abs, _, _)| abs);
+        let Some((abs, len, flow)) = next else {
+            break;
+        };
+        matches.push((abs, flow));
+        pos = abs + len;
+    }
+
+    if lower.contains("flow.server.mismatch") {
+        matches.get(1).or_else(|| matches.first()).map(|&(_, flow)| flow)
+    } else {
+        matches.first().map(|&(_, flow)| flow)
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +460,10 @@ mod tests {
             LearnedChannel::new("create:toolbox_dispose_all", "1", LearnedFlow::Bidirectional),
             LearnedChannel::new("sable:stop_tracking_sub_level", "1", LearnedFlow::Serverbound),
             LearnedChannel::new("create:sync_rail_graph", "1", LearnedFlow::Clientbound),
+            LearnedChannel::new("mod_a:swapped", "1", LearnedFlow::Clientbound),
+            LearnedChannel::new("mod_b:missing_ver", "1", LearnedFlow::Serverbound),
+            LearnedChannel::new("mod_c:server_missing_flow", "1", LearnedFlow::Serverbound),
+            LearnedChannel::new("mod_d:server_mismatch_flow", "1", LearnedFlow::Serverbound),
         ];
         let summary = concat!(
             "create:toolbox_dispose_all: neoforge.network.negotiation.failure.mod ",
@@ -422,10 +471,18 @@ mod tests {
             "sable:stop_tracking_sub_level: neoforge.network.negotiation.failure.mod ",
             "neoforge.network.negotiation.failure.flow.client.mismatch CLIENTBOUND SERVERBOUND; ",
             "create:sync_rail_graph: neoforge.network.negotiation.failure.mod ",
-            "neoforge.network.negotiation.failure.version.mismatch 1 6.0.10"
+            "neoforge.network.negotiation.failure.version.mismatch 6.0.10 1; ",
+            "mod_a:swapped: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.version.mismatch 1 2.3.4; ",
+            "mod_b:missing_ver: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.version.server.missing 2.5.0; ",
+            "mod_c:server_missing_flow: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.flow.server.missing SERVERBOUND; ",
+            "mod_d:server_mismatch_flow: neoforge.network.negotiation.failure.mod ",
+            "neoforge.network.negotiation.failure.flow.server.mismatch SERVERBOUND CLIENTBOUND"
         );
         let learned = parse_disconnect_channels(summary, &offered);
-        assert_eq!(learned.len(), 3);
+        assert_eq!(learned.len(), 7);
 
         let toolbox = learned.iter().find(|c| c.id == "create:toolbox_dispose_all").unwrap();
         assert_eq!(toolbox.flow, LearnedFlow::Serverbound);
@@ -436,6 +493,19 @@ mod tests {
         let rail = learned.iter().find(|c| c.id == "create:sync_rail_graph").unwrap();
         assert_eq!(rail.version, "6.0.10");
         assert_eq!(rail.flow, LearnedFlow::Clientbound);
+
+        let swapped = learned.iter().find(|c| c.id == "mod_a:swapped").unwrap();
+        assert_eq!(swapped.version, "2.3.4");
+        assert_eq!(swapped.flow, LearnedFlow::Clientbound);
+
+        let missing_ver = learned.iter().find(|c| c.id == "mod_b:missing_ver").unwrap();
+        assert_eq!(missing_ver.version, "2.5.0");
+
+        let srv_missing = learned.iter().find(|c| c.id == "mod_c:server_missing_flow").unwrap();
+        assert_eq!(srv_missing.flow, LearnedFlow::Bidirectional);
+
+        let srv_mismatch = learned.iter().find(|c| c.id == "mod_d:server_mismatch_flow").unwrap();
+        assert_eq!(srv_mismatch.flow, LearnedFlow::Clientbound);
     }
 
     #[test]

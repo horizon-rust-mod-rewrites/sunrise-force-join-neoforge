@@ -234,11 +234,12 @@ impl CompatManifest {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("compat-manifest");
+            let source_key = path.to_string_lossy();
             let text = match fs::read_to_string(path) {
                 Ok(t) => t,
                 Err(err) => {
                     diagnostics.push(CompatDiagnostic {
-                        key: format!("read:{source_label}"),
+                        key: format!("read:{source_key}"),
                         message: format!(
                             "failed to read compat manifest '{source_label}': {err}"
                         ),
@@ -253,9 +254,9 @@ impl CompatManifest {
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
                 || text_str.trim_start().starts_with('{');
             let (parsed, file_diags) = if is_json {
-                Self::parse_json_with_diagnostics(text_str, source_label)
+                Self::parse_json_with_source(text_str, source_label, &source_key)
             } else {
-                Self::parse_toml_with_diagnostics(text_str, source_label)
+                Self::parse_toml_with_source(text_str, source_label, &source_key)
             };
             combined.merge_from(parsed);
             diagnostics.extend(file_diags);
@@ -275,6 +276,14 @@ impl CompatManifest {
         input: &str,
         source_label: &str,
     ) -> (Self, Vec<CompatDiagnostic>) {
+        Self::parse_toml_with_source(input, source_label, source_label)
+    }
+
+    fn parse_toml_with_source(
+        input: &str,
+        source_label: &str,
+        source_key: &str,
+    ) -> (Self, Vec<CompatDiagnostic>) {
         let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut manifest = Self::default();
         let mut diagnostics = Vec::new();
@@ -289,28 +298,39 @@ impl CompatManifest {
             }
 
             if let Some((arr_section, key, start_line, mut raw_buf)) = pending_array.take() {
-                raw_buf.push('\n');
-                raw_buf.push_str(line);
-                if find_unquoted_char(line, ']').is_some() {
-                    match parse_toml_string_array(&raw_buf) {
-                        Ok(items) => manifest.insert_spec_array(
-                            arr_section,
-                            &key,
-                            &items,
-                            source_label,
-                            &mut diagnostics,
+                if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+                    diagnostics.push(CompatDiagnostic {
+                        key: format!("unterminated_array:{source_key}:{key}"),
+                        message: format!(
+                            "unterminated array for '{key}' in compat manifest '{source_label}' (line {start_line})"
                         ),
-                        Err(err) => diagnostics.push(CompatDiagnostic {
-                            key: format!("spec_arr:{source_label}:{key}"),
-                            message: format!(
-                                "invalid skip spec array for '{key}' in '{source_label}' (line {start_line}): {err}"
-                            ),
-                        }),
-                    }
+                    });
+                    // Fall through to parse this line as a section header.
                 } else {
-                    pending_array = Some((arr_section, key, start_line, raw_buf));
+                    raw_buf.push('\n');
+                    raw_buf.push_str(line);
+                    if find_unquoted_char(line, ']').is_some() {
+                        match parse_toml_string_array(&raw_buf) {
+                            Ok(items) => manifest.insert_spec_array(
+                                arr_section,
+                                &key,
+                                &items,
+                                source_label,
+                                source_key,
+                                &mut diagnostics,
+                            ),
+                            Err(err) => diagnostics.push(CompatDiagnostic {
+                                key: format!("spec_arr:{source_key}:{key}"),
+                                message: format!(
+                                    "invalid skip spec array for '{key}' in '{source_label}' (line {start_line}): {err}"
+                                ),
+                            }),
+                        }
+                    } else {
+                        pending_array = Some((arr_section, key, start_line, raw_buf));
+                    }
+                    continue;
                 }
-                continue;
             }
 
             if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
@@ -321,7 +341,7 @@ impl CompatManifest {
                     "data_component_skippers" => TomlSection::DataComponentSkippers,
                     other => {
                         diagnostics.push(CompatDiagnostic {
-                            key: format!("section:{source_label}:{other}"),
+                            key: format!("section:{source_key}:{other}"),
                             message: format!(
                                 "ignoring unknown compat manifest section '[{other}]' in '{source_label}' (line {line_no})"
                             ),
@@ -334,7 +354,7 @@ impl CompatManifest {
 
             let Some((raw_key, raw_value)) = split_toml_key_value(line) else {
                 diagnostics.push(CompatDiagnostic {
-                    key: format!("syntax:{source_label}:{line_no}"),
+                    key: format!("syntax:{source_key}:{line_no}"),
                     message: format!(
                         "ignoring malformed line {line_no} in compat manifest '{source_label}'"
                     ),
@@ -350,6 +370,7 @@ impl CompatManifest {
                         key,
                         value,
                         source_label,
+                        source_key,
                         &mut diagnostics,
                     );
                 }
@@ -362,10 +383,11 @@ impl CompatManifest {
                                     key,
                                     &items,
                                     source_label,
+                                    source_key,
                                     &mut diagnostics,
                                 ),
                                 Err(err) => diagnostics.push(CompatDiagnostic {
-                                    key: format!("spec_arr:{source_label}:{key}"),
+                                    key: format!("spec_arr:{source_key}:{key}"),
                                     message: format!(
                                         "invalid skip spec array for '{key}' in '{source_label}' (line {line_no}): {err}"
                                     ),
@@ -381,11 +403,12 @@ impl CompatManifest {
                             key,
                             &spec_str,
                             source_label,
+                            source_key,
                             &mut diagnostics,
                         );
                     } else {
                         diagnostics.push(CompatDiagnostic {
-                            key: format!("spec:{source_label}:{key}"),
+                            key: format!("spec:{source_key}:{key}"),
                             message: format!(
                                 "invalid skip spec value for '{key}' in '{source_label}' (line {line_no}); expected quoted string or string array"
                             ),
@@ -394,7 +417,7 @@ impl CompatManifest {
                 }
                 TomlSection::Root => {
                     diagnostics.push(CompatDiagnostic {
-                        key: format!("root_key:{source_label}:{key}"),
+                        key: format!("root_key:{source_key}:{key}"),
                         message: format!(
                             "ignoring key '{key}' outside any compat manifest section in '{source_label}' (line {line_no})"
                         ),
@@ -406,7 +429,7 @@ impl CompatManifest {
 
         if let Some((_, key, _, _)) = pending_array {
             diagnostics.push(CompatDiagnostic {
-                key: format!("unterminated_array:{source_label}:{key}"),
+                key: format!("unterminated_array:{source_key}:{key}"),
                 message: format!(
                     "unterminated array for '{key}' in compat manifest '{source_label}'"
                 ),
@@ -428,6 +451,14 @@ impl CompatManifest {
         input: &str,
         source_label: &str,
     ) -> (Self, Vec<CompatDiagnostic>) {
+        Self::parse_json_with_source(input, source_label, source_label)
+    }
+
+    fn parse_json_with_source(
+        input: &str,
+        source_label: &str,
+        source_key: &str,
+    ) -> (Self, Vec<CompatDiagnostic>) {
         let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut manifest = Self::default();
         let mut diagnostics = Vec::new();
@@ -436,7 +467,7 @@ impl CompatManifest {
             Ok(val) => val,
             Err(err) => {
                 diagnostics.push(CompatDiagnostic {
-                    key: format!("json_syntax:{source_label}"),
+                    key: format!("json_syntax:{source_key}"),
                     message: format!("invalid JSON in compat manifest '{source_label}': {err}"),
                 });
                 return (manifest, diagnostics);
@@ -445,7 +476,7 @@ impl CompatManifest {
 
         let JsonValue::Object(top) = root else {
             diagnostics.push(CompatDiagnostic {
-                key: format!("json_root:{source_label}"),
+                key: format!("json_root:{source_key}"),
                 message: format!(
                     "compat manifest '{source_label}' root must be a JSON object"
                 ),
@@ -458,7 +489,7 @@ impl CompatManifest {
                 "block_state_counts" => {
                     let JsonValue::Object(entries) = section_val else {
                         diagnostics.push(CompatDiagnostic {
-                            key: format!("json_section:{source_label}:block_state_counts"),
+                            key: format!("json_section:{source_key}:block_state_counts"),
                             message: format!(
                                 "'block_state_counts' in '{source_label}' must be a JSON object"
                             ),
@@ -472,12 +503,13 @@ impl CompatManifest {
                                     &key,
                                     n,
                                     source_label,
+                                    source_key,
                                     &mut diagnostics,
                                 );
                             }
                             _ => {
                                 diagnostics.push(CompatDiagnostic {
-                                    key: format!("block_count:{source_label}:{key}"),
+                                    key: format!("block_count:{source_key}:{key}"),
                                     message: format!(
                                         "invalid block state count for '{key}' in '{source_label}'; expected positive integer"
                                     ),
@@ -494,7 +526,7 @@ impl CompatManifest {
                     };
                     let JsonValue::Object(entries) = section_val else {
                         diagnostics.push(CompatDiagnostic {
-                            key: format!("json_section:{source_label}:{section_name}"),
+                            key: format!("json_section:{source_key}:{section_name}"),
                             message: format!(
                                 "'{section_name}' in '{source_label}' must be a JSON object"
                             ),
@@ -509,6 +541,7 @@ impl CompatManifest {
                                     &key,
                                     &s,
                                     source_label,
+                                    source_key,
                                     &mut diagnostics,
                                 );
                             }
@@ -529,11 +562,12 @@ impl CompatManifest {
                                         &key,
                                         &items,
                                         source_label,
+                                        source_key,
                                         &mut diagnostics,
                                     );
                                 } else {
                                     diagnostics.push(CompatDiagnostic {
-                                        key: format!("spec:{source_label}:{key}"),
+                                        key: format!("spec:{source_key}:{key}"),
                                         message: format!(
                                             "invalid skip spec array for '{key}' in '{source_label}'; all elements must be strings"
                                         ),
@@ -542,7 +576,7 @@ impl CompatManifest {
                             }
                             _ => {
                                 diagnostics.push(CompatDiagnostic {
-                                    key: format!("spec:{source_label}:{key}"),
+                                    key: format!("spec:{source_key}:{key}"),
                                     message: format!(
                                         "invalid skip spec for '{key}' in '{source_label}'; expected string or string array"
                                     ),
@@ -553,7 +587,7 @@ impl CompatManifest {
                 }
                 other => {
                     diagnostics.push(CompatDiagnostic {
-                        key: format!("section:{source_label}:{other}"),
+                        key: format!("section:{source_key}:{other}"),
                         message: format!(
                             "ignoring unknown compat manifest key '{other}' in '{source_label}'"
                         ),
@@ -570,13 +604,16 @@ impl CompatManifest {
         key: &str,
         raw_val: &str,
         source_label: &str,
+        source_key: &str,
         diagnostics: &mut Vec<CompatDiagnostic>,
     ) {
         let cleaned: String = raw_val.chars().filter(|&c| c != '_').collect();
         match cleaned.parse::<i64>() {
-            Ok(n) => self.insert_block_state_count_i64(key, n, source_label, diagnostics),
+            Ok(n) => {
+                self.insert_block_state_count_i64(key, n, source_label, source_key, diagnostics)
+            }
             Err(_) => diagnostics.push(CompatDiagnostic {
-                key: format!("block_count:{source_label}:{key}"),
+                key: format!("block_count:{source_key}:{key}"),
                 message: format!(
                     "invalid block state count '{raw_val}' for '{key}' in '{source_label}'"
                 ),
@@ -589,11 +626,12 @@ impl CompatManifest {
         key: &str,
         n: i64,
         source_label: &str,
+        source_key: &str,
         diagnostics: &mut Vec<CompatDiagnostic>,
     ) {
         let Some(id) = validate_modded_resource_id(key) else {
             diagnostics.push(CompatDiagnostic {
-                key: format!("resource_id:{source_label}:{key}"),
+                key: format!("resource_id:{source_key}:{key}"),
                 message: format!(
                     "invalid or vanilla resource ID '{key}' in block_state_counts ('{source_label}')"
                 ),
@@ -602,7 +640,7 @@ impl CompatManifest {
         };
         if n < 1 || n > i64::from(MAX_BLOCK_STATE_COUNT) {
             diagnostics.push(CompatDiagnostic {
-                key: format!("block_count_range:{source_label}:{id}"),
+                key: format!("block_count_range:{source_key}:{id}"),
                 message: format!(
                     "out-of-range block state count {n} for '{id}' in '{source_label}' (must be 1..={MAX_BLOCK_STATE_COUNT})"
                 ),
@@ -618,11 +656,12 @@ impl CompatManifest {
         key: &str,
         raw_spec: &str,
         source_label: &str,
+        source_key: &str,
         diagnostics: &mut Vec<CompatDiagnostic>,
     ) {
         let Some(id) = validate_modded_resource_id(key) else {
             diagnostics.push(CompatDiagnostic {
-                key: format!("resource_id:{source_label}:{key}"),
+                key: format!("resource_id:{source_key}:{key}"),
                 message: format!(
                     "invalid or vanilla resource ID '{key}' in '{source_label}'"
                 ),
@@ -631,7 +670,7 @@ impl CompatManifest {
         };
         let Some(spec) = WireSkipSpec::parse_str(raw_spec) else {
             diagnostics.push(CompatDiagnostic {
-                key: format!("skip_spec:{source_label}:{id}:{raw_spec}"),
+                key: format!("skip_spec:{source_key}:{id}:{raw_spec}"),
                 message: format!(
                     "unknown or invalid skip spec '{raw_spec}' for '{id}' in '{source_label}'"
                 ),
@@ -647,11 +686,12 @@ impl CompatManifest {
         key: &str,
         items: &[String],
         source_label: &str,
+        source_key: &str,
         diagnostics: &mut Vec<CompatDiagnostic>,
     ) {
         let Some(id) = validate_modded_resource_id(key) else {
             diagnostics.push(CompatDiagnostic {
-                key: format!("resource_id:{source_label}:{key}"),
+                key: format!("resource_id:{source_key}:{key}"),
                 message: format!(
                     "invalid or vanilla resource ID '{key}' in '{source_label}'"
                 ),
@@ -660,7 +700,7 @@ impl CompatManifest {
         };
         let Some(spec) = WireSkipSpec::parse_slice(items) else {
             diagnostics.push(CompatDiagnostic {
-                key: format!("skip_spec_arr:{source_label}:{id}"),
+                key: format!("skip_spec_arr:{source_key}:{id}"),
                 message: format!(
                     "invalid composite skip spec for '{id}' in '{source_label}'"
                 ),
@@ -1124,29 +1164,40 @@ fn split_toml_key_value(line: &str) -> Option<(String, &str)> {
 
 fn parse_toml_quoted_string(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        let mut closed = false;
         while let Some(ch) = chars.next() {
             if ch == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => {
+                match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    other => {
                         out.push('\\');
                         out.push(other);
                     }
-                    None => out.push('\\'),
                 }
-            } else {
-                out.push(ch);
+                continue;
             }
+            if ch == '"' {
+                closed = true;
+                break;
+            }
+            out.push(ch);
+        }
+        if !closed || !chars.as_str().trim().is_empty() {
+            return None;
         }
         return Some(out);
     }
-    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let (inner, trailing) = rest.split_once('\'')?;
+        if !trailing.trim().is_empty() {
+            return None;
+        }
         return Some(inner.to_owned());
     }
     None
@@ -1777,5 +1828,52 @@ mod tests {
         let (jmanifest, jdiags) = CompatManifest::parse_json_with_diagnostics(json, "bom.json");
         assert_eq!(jmanifest.block_state_counts.get("mymod:ok"), Some(&3));
         assert_eq!(jdiags.len(), 1);
+    }
+
+    #[test]
+    fn unterminated_array_does_not_swallow_following_section_and_rejects_escaped_quote() {
+        let toml = r#"
+            [command_argument_skippers]
+            "mymod:broken" = [
+                "varint",
+
+            [data_component_skippers]
+            "mymod:good" = "bool"
+            "mymod:bad_escape" = "bool\"
+            "mymod:two_tokens" = "bool" "int"
+        "#;
+        let (manifest, diags) = CompatManifest::parse_toml_with_diagnostics(toml, "unterm.toml");
+        assert!(manifest.command_argument_skippers.is_empty());
+        assert_eq!(
+            manifest.data_component_skippers.get("mymod:good"),
+            Some(&WireSkipSpec {
+                ops: vec![WireSkipOp::Bool]
+            })
+        );
+        assert_eq!(manifest.data_component_skippers.len(), 1);
+        assert_eq!(diags.len(), 3, "expected 3 diagnostics, got: {diags:?}");
+    }
+
+    #[test]
+    fn duplicate_basenames_in_different_dirs_keep_distinct_diagnostic_keys() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sfjn-compat-dedup-{nanos}"));
+        let dir_a = root.join("pack-a");
+        let dir_b = root.join("pack-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("compat.json");
+        let file_b = dir_b.join("compat.json");
+        fs::write(&file_a, "{bad").unwrap();
+        fs::write(&file_b, "{bad").unwrap();
+
+        let (_, diags) = CompatManifest::load_from_paths(&[file_a, file_b]);
+        assert_eq!(diags.len(), 2);
+        assert_ne!(diags[0].key, diags[1].key);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

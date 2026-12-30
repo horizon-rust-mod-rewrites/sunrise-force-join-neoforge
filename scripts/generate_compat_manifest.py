@@ -15,10 +15,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
 MAX_BLOCK_STATE_COUNT = 65_536
+_VALID_NAMESPACE_RE = re.compile(r"^[a-z0-9_.-]+$")
+_VALID_PATH_RE = re.compile(r"^[a-z0-9_./-]+$")
 
 
 def extract_block_state_counts(
@@ -41,7 +44,7 @@ def extract_block_state_counts(
         ns, path = raw_id.split(":", 1)
         ns_l = ns.strip().lower()
         path_l = path.strip().lower()
-        if not ns_l or not path_l:
+        if not _VALID_NAMESPACE_RE.match(ns_l) or not _VALID_PATH_RE.match(path_l):
             warnings.append(f"skipping malformed block id: {raw_id!r}")
             continue
         if not include_vanilla and ns_l == "minecraft":

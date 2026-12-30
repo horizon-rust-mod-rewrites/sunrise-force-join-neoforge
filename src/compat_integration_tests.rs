@@ -17,6 +17,7 @@ static COMPAT_TEST_REGISTERED: Once = Once::new();
 
 const CLIENT_PROTOCOL: i32 = TARGET.protocol_version();
 const ADDON_GEARBOX_STATE_ID: u32 = 500;
+const AFTER_MULTI_STATE_ID: u32 = 501;
 
 const S2C_767_BLOCK_UPDATE: i32 = 0x09;
 const S2C_767_COMMANDS: i32 = 0x11;
@@ -59,6 +60,11 @@ fn register_compat_manifest_and_addon_overrides() {
         });
         api::register_block_mapper("compataddon", |id| {
             (id == "compataddon:gearbox").then_some(ADDON_GEARBOX_STATE_ID)
+        });
+        // Give `manifestmod:after_multi` a distinct target state ID so the test proves
+        // `manifestmod:multi_block` actually consumed all 4 states (`26_685..=26_688`).
+        api::register_block_mapper("manifestmod", |id| {
+            (id == "manifestmod:after_multi").then_some(AFTER_MULTI_STATE_ID)
         });
         // `addonmod:custom_arg` consumes 1 byte (bool) instead of manifest's 4 bytes (int).
         api::register_command_argument_skipper("addonmod", |id, rest| {
@@ -194,14 +200,14 @@ fn encode_login_767() -> Vec<u8> {
     p
 }
 
-fn decode_block_update_777(payload: &[u8]) -> (i64, i32) {
+fn decode_block_update_target(payload: &[u8]) -> (i64, i32) {
     let pos = i64::from_be_bytes(payload[..8].try_into().unwrap());
     let mut idx = 8;
     let state = read_varint_slice(payload, &mut idx);
     (pos, state)
 }
 
-fn decode_set_slot_777(payload: &[u8]) -> (i32, i32, Vec<u8>) {
+fn decode_set_slot_target(payload: &[u8]) -> (i32, i32, Vec<u8>) {
     let mut pos = 0usize;
     let _window = read_varint_slice(payload, &mut pos);
     let _state = read_varint_slice(payload, &mut pos);
@@ -299,7 +305,7 @@ fn end_to_end_compat_manifest_and_addon_precedence() {
         //    - manifestmod:multi_block occupies 26_685..=26_688 (count 4 from manifest)
         //    - manifestmod:after_multi starts at 26_689 (count 1 from manifest)
         write_frame(&mut sock, S2C_767_BLOCK_UPDATE, &encode_block_update(10, 26_684)).unwrap();
-        write_frame(&mut sock, S2C_767_BLOCK_UPDATE, &encode_block_update(11, 26_687)).unwrap();
+        write_frame(&mut sock, S2C_767_BLOCK_UPDATE, &encode_block_update(11, 26_688)).unwrap();
         write_frame(&mut sock, S2C_767_BLOCK_UPDATE, &encode_block_update(12, 26_689)).unwrap();
 
         // 2. COMMANDS with modded parsers + trailing literal node "tail"
@@ -397,7 +403,7 @@ fn end_to_end_compat_manifest_and_addon_precedence() {
     for _ in 0..24 {
         let (pid, payload) = read_frame(&mut client).unwrap();
         if pid == S2C_TARGET_BLOCK_UPDATE {
-            block_updates.push(decode_block_update_777(&payload));
+            block_updates.push(decode_block_update_target(&payload));
         } else if pid == S2C_TARGET_COMMANDS {
             commands_payload = Some(payload);
         } else if pid == S2C_TARGET_CONTAINER_SET_SLOT {
@@ -413,7 +419,7 @@ fn end_to_end_compat_manifest_and_addon_precedence() {
         vec![
             (10, ADDON_GEARBOX_STATE_ID as i32),
             (11, DEFAULT_PLACEHOLDER_BLOCK_STATE_ID as i32),
-            (12, DEFAULT_PLACEHOLDER_BLOCK_STATE_ID as i32),
+            (12, AFTER_MULTI_STATE_ID as i32),
         ]
     );
 
@@ -427,7 +433,7 @@ fn end_to_end_compat_manifest_and_addon_precedence() {
     );
 
     let slot_out = slot_payload.expect("missing translated CONTAINER_SET_SLOT packet");
-    let (item_id, added_count, raw_comps) = decode_set_slot_777(&slot_out);
+    let (item_id, added_count, raw_comps) = decode_set_slot_target(&slot_out);
     assert_eq!(item_id, 1);
     assert_eq!(added_count, 2);
     assert!(contains_subslice(&raw_comps, &[3, 7]));

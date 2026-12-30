@@ -141,7 +141,7 @@ impl ModConfig {
                     ActiveArray::CompatManifests => &mut cfg.compat_manifests,
                 };
                 extract_quoted_strings(line, target);
-                if line.contains(']') {
+                if contains_unquoted_char(line, ']') {
                     active_array = None;
                 }
                 continue;
@@ -273,7 +273,9 @@ impl ModConfig {
                         }
                         "compat_manifests" => {
                             extract_quoted_strings(value, &mut cfg.compat_manifests);
-                            if value.contains('[') && !value.contains(']') {
+                            if contains_unquoted_char(value, '[')
+                                && !contains_unquoted_char(value, ']')
+                            {
                                 active_array = Some(ActiveArray::CompatManifests);
                             }
                         }
@@ -449,8 +451,14 @@ pub fn normalize_host_port(raw: &str) -> Option<String> {
 
 fn strip_comment(line: &str) -> &str {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match quote {
+            Some('"') if ch == '\\' => escaped = true,
             Some(q) if ch == q => quote = None,
             Some(_) => {}
             None if ch == '"' || ch == '\'' => quote = Some(ch),
@@ -459,6 +467,26 @@ fn strip_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+fn contains_unquoted_char(s: &str, target: char) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == target => return true,
+            None => {}
+        }
+    }
+    false
 }
 
 fn split_key_value(line: &str) -> Option<(String, &str)> {
@@ -482,8 +510,33 @@ fn extract_quoted_strings(segment: &str, out: &mut Vec<String>) {
     while let Some(c) = chars.next() {
         if c == '"' {
             let mut buf = String::new();
-            for ch in chars.by_ref() {
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('"') => buf.push('"'),
+                        Some('\\') => buf.push('\\'),
+                        Some('n') => buf.push('\n'),
+                        Some('t') => buf.push('\t'),
+                        Some(other) => {
+                            buf.push('\\');
+                            buf.push(other);
+                        }
+                        None => break,
+                    }
+                    continue;
+                }
                 if ch == '"' {
+                    break;
+                }
+                buf.push(ch);
+            }
+            if !buf.is_empty() {
+                out.push(buf);
+            }
+        } else if c == '\'' {
+            let mut buf = String::new();
+            for ch in chars.by_ref() {
+                if ch == '\'' {
                     break;
                 }
                 buf.push(ch);
@@ -831,6 +884,25 @@ mod tests {
         assert_eq!(
             cfg.compat_manifests,
             vec!["pack-blocks.toml".to_owned(), "extra/custom.json".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parses_compat_manifests_windows_paths_single_quotes_and_brackets() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            compat_manifests = [
+                "C:\\Users\\Alice\\[1.21.1]-pack.toml",
+                'D:\Mods\[extra]\compat.json',
+            ]
+            "#,
+        );
+        assert_eq!(
+            cfg.compat_manifests,
+            vec![
+                r"C:\Users\Alice\[1.21.1]-pack.toml".to_owned(),
+                r"D:\Mods\[extra]\compat.json".to_owned(),
+            ]
         );
     }
 }

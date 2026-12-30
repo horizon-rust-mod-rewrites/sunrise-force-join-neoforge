@@ -14,6 +14,7 @@ This mod contains **no mixins and no TCP proxy of its own**. Instead, it depends
 - **Fallback entity metadata sanitization (`register_clientbound_play_packet_filter`, `register_clientbound_play_filter`, `register_fallback_entity_metadata_translator`, `register_fallback_entity_data_serializer_decoder`, `register_session_reconfigure_hook`)**: Tracks entities directly from `EntityMapContext` (bounded FIFO retention per connection thread, failing closed to base-entity sanitization if a live fallback entity or active session is evicted while keeping the player entity and known non-fallback spawns untouched), strips incompatible modded `SET_ENTITY_DATA` indices/serializers while keeping safe base `Entity` fields (`0..=7`), and emits `ArmorStand` `Small` / `NoBasePlate` / `Marker` flags immediately on `ADD_ENTITY` even when the server never sends `SET_ENTITY_DATA`.
 - **AutoModpack bypass (`register_fallback_login_query_handler`, `register_config_channel`)**: Answers AutoModpack v5 (`automodpack:connect` Login query and Configuration sync with `JoinOutcome.CONTINUE`) and v4 (`automodpack:handshake` JSON echo and `automodpack:data` `"false"`) so players can join AutoModpack-enabled servers without downloading the modpack. Enabled by default (`bypass_automodpack = true`) and registered as a fallback so a real native AutoModpack port can override it.
 - **Optional auto-proxy server list (`register_server_matcher`)**: Lets you list NeoForge servers in `horizon-force-join-neoforge.toml` (Horizon, falling back to `sunrise-force-join-neoforge.toml`) or `sunrise-force-join-neoforge.toml` (Sunrise) so you don't have to prefix them with `nf://`.
+- **Data-driven mod compatibility manifests (`register_fallback_block_state_schema`, `register_fallback_command_argument_skipper`, `register_fallback_data_component_decoder`)**: Loads external TOML/JSON compat manifests declaring `block_state_counts`, `command_argument_skippers`, and `data_component_skippers` without rebuilding `.smod`/`.hmod`, while keeping namespace-specific addons higher precedence.
 
 Because the bridge always checks namespace-specific addons first, installing real Sunrise/Horizon ports alongside this mod (for example, a Create or server-password addon) automatically overrides the fallback placeholders for those mods.
 
@@ -62,6 +63,9 @@ servers = [
 # Optional: bypass AutoModpack (v4 & v5) Login/Configuration checks (default = true)
 # bypass_automodpack = true
 
+# Optional: extra TOML/JSON mod compatibility manifests (relative to config directory or absolute)
+# compat_manifests = ["pack-blocks.toml", "extra-skippers.json"]
+
 # Optional: customize non-solid block classification (supports "ns:path", "ns:*", "ns:prefix*", or substring)
 # non_solid_block_patterns = ["mymod:thin_*"]
 # solid_block_patterns = ["mymod:torch_block"]
@@ -84,6 +88,34 @@ servers = [
 # Optional: ordered pattern-to-item-ID overrides (first match wins; supports '*' wildcards)
 # [item_placeholder_overrides]
 # "mymod:*_wand" = 1060
+```
+
+### Data-Driven Mod Compatibility Manifests (TOML / JSON)
+
+Place external compat manifest files alongside your config file (`sunrise-force-join-neoforge-compat.toml`/`.json`, or `horizon-force-join-neoforge-compat.toml`/`.json` on Horizon), drop multiple `.toml`/`.json` files into `sunrise-force-join-neoforge-compat/` (or `horizon-force-join-neoforge-compat/`), or reference them via `compat_manifests = [...]`:
+
+```toml
+[block_state_counts]
+"create:cogwheel" = 6
+"farmersdelight:tomatoes" = 8
+
+[command_argument_skippers]
+"ponder:config_path" = "singleton"
+"mymod:enum_arg" = "utf_string"
+"mymod:pair_arg" = ["varint", "bool"]
+
+[data_component_skippers]
+"omnicrossbow:honey_slick" = "bool"
+"create:banktank_air" = "varint"
+"sophisticatedcore:render_info_tag" = "nbt_compound"
+```
+
+Supported wire-skip primitives: `unit`/`singleton`, `bool`, `byte`, `short`, `int`, `long`, `float`, `double`, `varint`, `varlong`, `utf_string`/`string`, `uuid`, `block_pos`, `nbt_compound`, `nbt_tag`, `fixed:<N>`, or composite arrays / `+`-joined sequences (e.g. `["varint", "utf_string"]`). Manifest entries are registered as fallback hooks so dedicated namespace-specific addons always take precedence, and invalid entries are skipped safely with deduplicated warnings.
+
+To generate an exact `block_state_counts` manifest for an entire NeoForge `1.21.1` modpack from a server's `--reports` dump (`reports/blocks.json`):
+
+```sh
+python3 scripts/generate_compat_manifest.py reports/blocks.json -o sunrise-force-join-neoforge-compat.toml
 ```
 
 ## Building from Source

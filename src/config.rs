@@ -74,6 +74,9 @@ pub struct ModConfig {
     /// Enable or disable the built-in AutoModpack (v4 & v5) Login/Configuration bypass
     /// (defaults to `true`).
     pub bypass_automodpack: Option<bool>,
+    /// Optional explicit paths (relative to the config file directory or absolute) to external
+    /// TOML/JSON mod compatibility manifests loaded in addition to auto-discovered manifests.
+    pub compat_manifests: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,7 @@ enum ActiveArray {
     RideableEntityPatterns,
     WatercraftEntityPatterns,
     NonRideableEntityPatterns,
+    CompatManifests,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,12 +102,17 @@ enum Section {
 impl ModConfig {
     /// Load configuration from the first existing config file path, or return defaults.
     pub fn load() -> Self {
+        Self::load_with_path().0
+    }
+
+    /// Load configuration together with the resolved file path that was loaded, if any.
+    pub fn load_with_path() -> (Self, Option<PathBuf>) {
         for path in candidate_config_paths() {
             if let Ok(text) = fs::read_to_string(&path) {
-                return Self::parse_toml(&text);
+                return (Self::parse_toml(&text), Some(path));
             }
         }
-        Self::default()
+        (Self::default(), None)
     }
 
     /// Minimal zero-dependency parser for `sunrise-force-join-neoforge.toml`.
@@ -129,6 +138,7 @@ impl ModConfig {
                     ActiveArray::NonRideableEntityPatterns => {
                         &mut cfg.non_rideable_entity_patterns
                     }
+                    ActiveArray::CompatManifests => &mut cfg.compat_manifests,
                 };
                 extract_quoted_strings(line, target);
                 if line.contains(']') {
@@ -261,6 +271,12 @@ impl ModConfig {
                                 cfg.bypass_automodpack = Some(v);
                             }
                         }
+                        "compat_manifests" => {
+                            extract_quoted_strings(value, &mut cfg.compat_manifests);
+                            if value.contains('[') && !value.contains(']') {
+                                active_array = Some(ActiveArray::CompatManifests);
+                            }
+                        }
                         _ => {}
                     },
                     Section::ItemCategoryPlaceholders => {
@@ -372,6 +388,22 @@ fn candidate_config_paths() -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+/// Unique candidate directories searched for config and compat manifest files.
+pub(crate) fn candidate_config_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for path in candidate_config_paths() {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 fn strip_nf_prefix(s: &str) -> Option<&str> {
@@ -783,6 +815,22 @@ mod tests {
         assert_eq!(
             cfg.non_rideable_entity_patterns,
             vec!["mymod:decorative_chair".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parses_compat_manifests_inline_and_multiline() {
+        let cfg = ModConfig::parse_toml(
+            r#"
+            compat_manifests = [
+                "pack-blocks.toml",
+                "extra/custom.json",
+            ]
+            "#,
+        );
+        assert_eq!(
+            cfg.compat_manifests,
+            vec!["pack-blocks.toml".to_owned(), "extra/custom.json".to_owned()]
         );
     }
 }
